@@ -195,8 +195,8 @@ pub fn compute_pcm16_rms(pcm: &[u8]) -> f64 {
         return 0.0;
     }
     let mut sum_sq = 0.0_f64;
-    for chunk in pcm.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
+    for chunk in pcm.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk) as f64;
         sum_sq += sample * sample;
     }
     (sum_sq / sample_count as f64).sqrt()

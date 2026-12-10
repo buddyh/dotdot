@@ -172,8 +172,10 @@ fn resample_mono_s16le(input_bytes: &[u8], src_rate: u32, dst_rate: u32) -> Vec<
         return input_bytes.to_vec();
     }
     let samples: Vec<i16> = input_bytes
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
         .collect();
     let ratio = (src_rate as f64) / (dst_rate as f64);
     let out_len = ((samples.len() as f64) / ratio).floor() as usize;
@@ -761,8 +763,8 @@ mod tests {
         let input = make_frame(1000, 240); // 10 ms @ 24 kHz
         let output = resample_mono_s16le(&input, 24_000, 16_000);
         assert_eq!(output.len(), 160 * 2); // 10 ms @ 16 kHz
-        for chunk in output.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in output.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*chunk);
             assert_eq!(sample, 1000);
         }
     }

@@ -1166,8 +1166,8 @@ pub fn start_wake_word_worker_with_cooldown(
                     continue;
                 }
 
-                for (dst, chunk) in f32_buf.iter_mut().zip(pcm_buf.chunks_exact(2)) {
-                    let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+                for (dst, chunk) in f32_buf.iter_mut().zip(pcm_buf.as_chunks::<2>().0) {
+                    let sample = i16::from_le_bytes(*chunk);
                     *dst = sample as f32 / 32768.0;
                 }
                 pcm_buf.clear();
