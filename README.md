@@ -7,6 +7,8 @@
 
 Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a low-latency Wi-Fi voice satellite for ChatGPT Dot or any open, self-hosted voice AI stack — compiled into a single Rust binary (`dotdot`).
 
+**[Watch the video demo on X →](https://x.com/buddyhadry/status/2131060566861213874)**
+
 > **Disclaimer & Non-Affiliation**
 >
 > `dotdot` is an independent open-source project and is **not** affiliated with, endorsed by, or sponsored by Amazon or OpenAI.
