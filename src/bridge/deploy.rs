@@ -412,11 +412,17 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+fn wrap_remote_privilege(script: &str) -> String {
+    let quoted = shell_quote(script);
+    format!("if [ \"$(id -u)\" -eq 0 ]; then sh -c {quoted}; else sudo -n sh -c {quoted}; fi")
+}
+
 async fn run_ssh_script(
     ssh_host: &str,
     script: &str,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<String> {
+    let remote_cmd = wrap_remote_privilege(script);
     let mut cmd = Command::new("ssh");
     cmd.args([
         "-o",
@@ -425,7 +431,7 @@ async fn run_ssh_script(
         "ConnectTimeout=10",
         "--",
         ssh_host,
-        script,
+        &remote_cmd,
     ])
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
