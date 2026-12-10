@@ -1,0 +1,101 @@
+# dotdot configuration template
+# Run `dotdot init` to generate config.local.toml and .env automatically,
+# or copy this file to config.local.toml (gitignored) and customize.
+
+[bridge]
+host = "0.0.0.0"
+port = 8765
+auth_token_env = "DOTDOT_TOKEN"
+# Voice backend: "chatgpt-dot-call" | "modular-pipeline"
+backend = "chatgpt-dot-call"
+idle_timeout_sec = 90
+max_call_duration_sec = 1800
+
+[pipewire]
+mic_sink = "dotdot_mic_sink"
+mic_source = "dotdot_mic"
+spk_sink = "dotdot_spk_sink"
+sample_rate = 16000
+channels = 1
+frame_ms = 20
+
+[backends.chatgpt_dot_call]
+url = "https://chatgpt.com/dots/home"
+profile_dir = ".chromium-profile"
+headless = true
+# Optional: path to system Chrome/Chromium (auto-detected if empty)
+executable_path = ""
+speaking_rms_threshold = 300.0
+speaking_hold_ms = 350
+
+[backends.chatgpt_dot_call.selectors]
+call_button = [
+  'button[aria-label="Start call"]',
+  'button[aria-label*="call" i]',
+  'button[aria-label*="voice" i]',
+  '[data-testid*="voice" i]',
+]
+hangup_button = [
+  'button[aria-label="Hang up"]',
+  'button[aria-label*="End call" i]',
+  'button[aria-label*="Hang up" i]',
+]
+mute_button = [
+  'button[aria-label="Mute"]',
+  'button[aria-label^="Mute" i]',
+]
+unmute_button = [
+  'button[aria-label="Unmute"]',
+  'button[aria-label^="Unmute" i]',
+]
+active_call = [
+  'button[aria-label="Hang up"]',
+  'button[aria-label*="End call" i]',
+]
+
+[backends.modular_pipeline]
+vad_rms_threshold = 450.0
+vad_silence_ms = 900
+max_utterance_sec = 20.0
+stt_base_url = "http://127.0.0.1:8000/v1"
+stt_model = "whisper-1"
+stt_api_key_env = "STT_API_KEY"
+llm_base_url = "http://127.0.0.1:8080/v1"
+llm_model = "dot"
+llm_api_key_env = "LLM_API_KEY"
+system_prompt = "You are a concise, helpful voice assistant speaking through a smart speaker. Reply in natural spoken sentences without markdown."
+tts_base_url = "http://127.0.0.1:8880/v1"
+tts_model = "tts-1"
+tts_voice = "alloy"
+tts_api_key_env = "TTS_API_KEY"
+
+[satellite]
+device_id = "echo-dot-1"
+# Set this to your Linux bridge host's LAN or Tailscale IP
+bridge_url = "ws://192.168.1.100:8765/ws"
+auth_token_env = "DOTDOT_TOKEN"
+assistant_mic_sock = "/run/biscuit-mic/assistant.sock"
+call_mic_sock = "/run/biscuit-mic/call.sock"
+ring_control_fifo = "/run/biscuit-ring/control"
+mute_state_file = "/run/biscuit-audio/muted"
+pipewire_runtime_dir = "/run/pipewire"
+action_button_device_name = "mt6779-keypad"
+action_button_keycode = 583
+enable_action_button = true
+# Optional on-device open-vocabulary wake word ("Hey Dot") via sherpa-onnx
+enable_wake_word = false
+wake_word_model = "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+wake_word_phrase = "hey dot"
+wake_word_threshold = 0.25
+wake_word_score = 1.5
+wake_word_threads = 2
+play_earcons = true
+
+[deploy]
+ssh_host = "biscuit-XXXX.local"
+# On Nura, /opt is a tiny ~14 MB persist partition; keep binaries/models under /var/lib/dotdot
+remote_dir = "/var/lib/dotdot"
+# Optional local path to prebuilt aarch64-unknown-linux-musl dotdot binary (auto-downloaded from GitHub Release if empty)
+satellite_binary_path = ""
+# Optional local path to prebuilt aarch64-linux-musl libsherpa-onnx-c-api.so (uploaded when set; otherwise verified on device)
+sherpa_lib_path = ""

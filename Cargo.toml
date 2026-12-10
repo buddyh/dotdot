@@ -1,0 +1,46 @@
+[package]
+name = "dotdot-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a Wi-Fi voice satellite for ChatGPT Dot or any open voice AI stack"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/buddyh/dotdot"
+homepage = "https://github.com/buddyh/dotdot"
+keywords = ["echo-dot", "postmarketos", "voice-assistant", "pipewire", "wake-word"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[[bin]]
+name = "dotdot"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+http = "1.2"
+libc = "0.2"
+libloading = "0.8"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
