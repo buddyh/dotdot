@@ -1,6 +1,7 @@
 # dotdot
 
 [![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/dotdot-bridge.svg)](https://crates.io/crates/dotdot-bridge)
 [![Release](https://img.shields.io/github/v/release/buddyh/dotdot)](https://github.com/buddyh/dotdot/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -79,10 +80,10 @@ Download the latest prebuilt release binary (`~/.local/bin/dotdot`):
 curl -fsSL https://github.com/buddyh/dotdot/releases/latest/download/install.sh | sh
 ```
 
-Or install from source with Cargo (requires Rust 1.88+):
+Or install from crates.io with Cargo (requires Rust 1.88+):
 
 ```sh
-cargo install --git https://github.com/buddyh/dotdot
+cargo install dotdot-bridge
 ```
 
 ### 2. Initialize configuration
