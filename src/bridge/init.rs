@@ -32,14 +32,40 @@ pub fn discover_biscuit_host() -> Option<String> {
 }
 
 fn discover_via_avahi() -> Option<String> {
-    let out = Command::new("avahi-browse")
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("avahi-browse")
         .args(["-r", "-p", "-t", "_ssh._tcp"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
-        return None;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let mut stdout = String::new();
+    child.stdout.take()?.read_to_string(&mut stdout).ok()?;
     for line in stdout.lines() {
         // Parseable resolved lines start with '=':
         // =;iface;protocol;name;type;domain;hostname;address;port;txt
