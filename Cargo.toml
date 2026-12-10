@@ -1,6 +1,6 @@
 [package]
 name = "dotdot-bridge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a Wi-Fi voice satellite for ChatGPT Dot or any open voice AI stack"
