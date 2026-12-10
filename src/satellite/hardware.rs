@@ -44,17 +44,29 @@ impl RingController {
         &self.fifo_path
     }
 
+    const CALL_ANIMATIONS: &[&str] =
+        &["act_speaking", "act_listening", "act_thinking", "act_error"];
+
     pub fn command_for_state(state: SessionState) -> &'static str {
         match state {
-            SessionState::Idle => "clear\n",
-            SessionState::Connecting => "play thinking\n",
-            SessionState::Listening => "play listening\n",
-            SessionState::Speaking => "play speaking\n",
-            SessionState::Error => "play error 2.0\n",
+            SessionState::Idle => "stop act_listening\n",
+            SessionState::Connecting => "play act_thinking\n",
+            SessionState::Listening => "play act_listening\n",
+            SessionState::Speaking => "play act_speaking\n",
+            SessionState::Error => "play act_error 3\n",
         }
     }
 
     pub fn set_state(&self, state: SessionState) -> std::io::Result<bool> {
+        if state == SessionState::Idle {
+            let mut any_written = false;
+            for anim in Self::CALL_ANIMATIONS {
+                if self.send_command(&format!("stop {anim}\n"))? {
+                    any_written = true;
+                }
+            }
+            return Ok(any_written);
+        }
         self.send_command(Self::command_for_state(state))
     }
 
@@ -706,23 +718,23 @@ mod tests {
     fn maps_session_states_to_ring_commands() {
         assert_eq!(
             RingController::command_for_state(SessionState::Idle),
-            "clear\n"
+            "stop act_listening\n"
         );
         assert_eq!(
             RingController::command_for_state(SessionState::Connecting),
-            "play thinking\n"
+            "play act_thinking\n"
         );
         assert_eq!(
             RingController::command_for_state(SessionState::Listening),
-            "play listening\n"
+            "play act_listening\n"
         );
         assert_eq!(
             RingController::command_for_state(SessionState::Speaking),
-            "play speaking\n"
+            "play act_speaking\n"
         );
         assert_eq!(
             RingController::command_for_state(SessionState::Error),
-            "play error 2.0\n"
+            "play act_error 3\n"
         );
     }
 
@@ -753,7 +765,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let n = reader.read(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"play listening\n");
+        assert_eq!(&buf[..n], b"play act_listening\n");
     }
 
     #[test]
