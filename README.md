@@ -1,5 +1,9 @@
 # dotdot
 
+[![CI](https://github.com/buddyh/dotdot/actions/workflows/ci.yml/badge.svg)](https://github.com/buddyh/dotdot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/buddyh/dotdot)](https://github.com/buddyh/dotdot/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a low-latency Wi-Fi voice satellite for ChatGPT Dot or any open, self-hosted voice AI stack — compiled into a single Rust binary (`dotdot`).
 
 > **Disclaimer & Non-Affiliation**
@@ -75,10 +79,10 @@ Download the latest prebuilt release binary (`~/.local/bin/dotdot`):
 curl -fsSL https://github.com/buddyh/dotdot/releases/latest/download/install.sh | sh
 ```
 
-Or install from crates.io with Cargo (requires Rust 1.88+):
+Or install from source with Cargo (requires Rust 1.88+):
 
 ```sh
-cargo install dotdot-bridge
+cargo install --git https://github.com/buddyh/dotdot
 ```
 
 ### 2. Initialize configuration
