@@ -1,0 +1,41 @@
+#!/sbin/openrc-run
+# dotdot Echo Dot 2nd Gen (Nura / postmarketOS) satellite service.
+# Pins real-time audio & optional wake-word inference to CPUs 1-3 (leaving CPU 0
+# clear for Wi-Fi, USB, and kernel IRQs) and logs to /tmp (tmpfs).
+
+name="dotdot-satellite"
+description="dotdot Wi-Fi voice satellite daemon"
+
+: "${DOTDOT_DIR:=/var/lib/dotdot}"
+: "${DOTDOT_BIN:=${DOTDOT_DIR}/dotdot}"
+: "${DOTDOT_CONFIG:=${DOTDOT_DIR}/config.local.toml}"
+: "${DOTDOT_ENV:=${DOTDOT_DIR}/.env}"
+: "${DOTDOT_LOG:=/tmp/dotdot-satellite.log}"
+: "${DOTDOT_CPUS:=1-3}"
+
+command="/usr/bin/taskset"
+command_args="-c ${DOTDOT_CPUS} ${DOTDOT_BIN} satellite run --config ${DOTDOT_CONFIG} --dotenv ${DOTDOT_ENV}"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="${DOTDOT_LOG}"
+error_log="${DOTDOT_LOG}"
+
+depend() {
+    need net localmount
+    after biscuit-mic-hub biscuit-pipewire biscuit-ring biscuit-audio
+}
+
+start_pre() {
+    if [ ! -x "${DOTDOT_BIN}" ]; then
+        eerror "dotdot binary not found or not executable: ${DOTDOT_BIN}"
+        return 1
+    fi
+    if [ ! -f "${DOTDOT_CONFIG}" ]; then
+        eerror "Satellite config not found: ${DOTDOT_CONFIG}"
+        return 1
+    fi
+    # Keep tmpfs log bounded on 468 MB Echo Dot RAM.
+    if [ -f "${DOTDOT_LOG}" ] && [ "$(wc -c < "${DOTDOT_LOG}" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        : > "${DOTDOT_LOG}"
+    fi
+}

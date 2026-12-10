@@ -1,0 +1,14 @@
+[Unit]
+Description=dotdot Wi-Fi Voice Bridge
+After=network-online.target pipewire.service pipewire-pulse.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.config/dotdot
+ExecStart=%h/.local/bin/dotdot bridge --config %h/.config/dotdot/config.local.toml --dotenv %h/.config/dotdot/.env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
