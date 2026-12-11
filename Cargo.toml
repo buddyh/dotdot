@@ -1,9 +1,9 @@
 [package]
 name = "dotdot-bridge"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a Wi-Fi voice satellite for ChatGPT Dot or any open voice AI stack"
+description = "Turn a 2nd-gen Amazon Echo Dot (postmarketOS/Nura) into a Wi-Fi voice satellite for ChatGPT Dot, Meta Muse, or any open voice AI stack"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/buddyh/dotdot"
@@ -27,6 +27,7 @@ rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }
@@ -35,6 +36,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
+uuid = { version = "1.16", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.19"

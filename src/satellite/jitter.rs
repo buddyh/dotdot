@@ -77,6 +77,13 @@ impl AudioJitterBuffer {
         }
     }
 
+    /// Pop the next buffered frame directly without re-arming prefill on empty.
+    pub fn pop_immediate(&mut self) -> Option<Vec<u8>> {
+        let frame = self.queue.pop_front()?;
+        self.stats.popped += 1;
+        Some(frame)
+    }
+
     pub fn clear(&mut self) {
         self.queue.clear();
         self.primed = false;

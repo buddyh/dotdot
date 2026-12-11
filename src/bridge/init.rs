@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, UdpSocket};
@@ -5,12 +6,13 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 
-use crate::config::{AppConfig, BackendKind, parse_dotenv_file};
+use crate::config::{AppConfig, BackendKind, normalize_route_key, parse_dotenv_file};
+use crate::satellite::wakeword::{SENTENCEPIECE_UNDERLINE, WakePhrase};
 
 /// Auto-detect the primary outbound LAN IPv4 address using the standard UDP socket trick.
 pub fn detect_lan_ipv4() -> Option<String> {
@@ -195,10 +197,174 @@ fn prompt_yes_no(label: &str, default: bool) -> Result<bool> {
     })
 }
 
-/// Guided `dotdot init` setup: detects LAN IP and Echo Dot mDNS host, creates `.env` (0600)
-/// with a 32-byte URL-safe bearer token, and writes `config.local.toml`.
+/// Options controlling `dotdot init` assistant and wake-word configuration.
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions {
+    pub non_interactive: bool,
+    /// Comma-separated list of assistants to enable (e.g. `"dot,muse"`). First becomes default.
+    pub assistants: Option<String>,
+    /// Repeatable `backend=phrase` overrides (e.g. `dot=hey jarvis`, `muse=hey buddy`).
+    pub wake_words: Vec<String>,
+}
+
+fn available_assistants_hint() -> String {
+    BackendKind::all()
+        .iter()
+        .map(BackendKind::short_name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parse a comma-separated list of assistant names/aliases (e.g. `"dot, muse"`).
+/// Preserves order and removes duplicates; the first entry becomes the default backend.
+pub fn parse_assistants_list(raw: &str) -> Result<Vec<BackendKind>> {
+    let mut selected = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let kind = BackendKind::parse_name(token).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported assistant `{token}`; expected one or more of: {}",
+                available_assistants_hint()
+            )
+        })?;
+        if !selected.contains(&kind) {
+            selected.push(kind);
+        }
+    }
+    if selected.is_empty() {
+        bail!(
+            "at least one assistant must be selected ({})",
+            available_assistants_hint()
+        );
+    }
+    Ok(selected)
+}
+
+/// Parse repeatable `backend=phrase` CLI overrides into a map.
+pub fn parse_wake_word_overrides(entries: &[String]) -> Result<HashMap<BackendKind, String>> {
+    let mut out = HashMap::new();
+    for entry in entries {
+        let Some((raw_backend, raw_phrase)) = entry.split_once('=') else {
+            bail!(
+                "invalid --wake-word `{entry}`; expected `backend=phrase` (e.g. `dot=hey jarvis`)"
+            );
+        };
+        let kind = BackendKind::parse_name(raw_backend).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown backend `{raw_backend}` in --wake-word `{entry}`; expected one of: {}",
+                available_assistants_hint()
+            )
+        })?;
+        let phrase = raw_phrase.trim();
+        if phrase.is_empty() {
+            bail!("wake-word phrase cannot be empty in `{entry}`");
+        }
+        out.insert(kind, phrase.to_string());
+    }
+    Ok(out)
+}
+
+fn existing_wake_word_for_backend(cfg: &AppConfig, kind: BackendKind) -> String {
+    // A route label can represent several spoken phrases, including phonetic aliases.
+    let phrases = cfg
+        .satellite
+        .wake_word_phrase
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let label = WakePhrase::parse(entry).map(|keyword| keyword.label());
+            cfg.bridge.resolve_backend_for_keyword(label.as_deref()) == kind
+        })
+        .collect::<Vec<_>>();
+    if phrases.is_empty() {
+        return kind.default_wake_word().to_string();
+    }
+    join_wake_words(&phrases)
+}
+
+fn join_wake_words(phrases: &[&str]) -> String {
+    // sherpa consumes verbatim SentencePiece input one keyword per line.
+    if phrases.iter().any(|p| p.contains(SENTENCEPIECE_UNDERLINE)) {
+        phrases.join("\n")
+    } else {
+        phrases.join(", ")
+    }
+}
+
+fn configure_wake_words(
+    cfg: &mut AppConfig,
+    enabled: bool,
+    wake_words: &[(BackendKind, String)],
+) -> Result<()> {
+    let mut routes = HashMap::new();
+    let mut phrases = Vec::new();
+    let tokenized = wake_words
+        .iter()
+        .any(|(_, p)| p.contains(SENTENCEPIECE_UNDERLINE));
+    for (kind, phrase) in wake_words {
+        if phrase.trim_matches([',', ' ', '\n', '\t']).is_empty() {
+            bail!("missing wake phrase for {}", kind.display_name());
+        }
+        for entry in phrase
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(keyword) = WakePhrase::parse(entry) else {
+                bail!("missing wake phrase for {}", kind.display_name());
+            };
+            if tokenized && !entry.contains(SENTENCEPIECE_UNDERLINE) {
+                bail!("use either plain phrases or SentencePiece tokens for all wake words");
+            }
+            if tokenized && wake_words.len() > 1 && keyword.explicit_label.is_none() {
+                bail!(
+                    "add an explicit @label to each tokenized wake word for multi-assistant routing"
+                );
+            }
+            let key = normalize_route_key(&keyword.label());
+            if key.is_empty() {
+                bail!("empty wake label for {}", kind.display_name());
+            }
+            if let Some(previous) = routes.insert(key.clone(), *kind)
+                && previous != *kind
+            {
+                bail!("wake label `{key}` is assigned to both {previous} and {kind}");
+            }
+            phrases.push(entry);
+        }
+    }
+    cfg.bridge.routes = routes;
+    cfg.satellite.enable_wake_word = enabled;
+    cfg.satellite.wake_word_phrase = join_wake_words(&phrases);
+    Ok(())
+}
+
+/// Guided `dotdot init` setup with default options.
 pub fn run_init(config_path: &Path, dotenv_path: &Path, non_interactive: bool) -> Result<()> {
-    let mut cfg = if config_path.is_file() {
+    run_init_with_options(
+        config_path,
+        dotenv_path,
+        InitOptions {
+            non_interactive,
+            ..Default::default()
+        },
+    )
+}
+
+/// Guided `dotdot init` setup: detects LAN IP and Echo Dot mDNS host, selects one or more
+/// assistants (defaulting wake words to `"hey dot"`, `"hey muse"`, etc. with custom overrides),
+/// creates `.env` (0600) with a 32-byte URL-safe bearer token, and writes `config.local.toml`.
+pub fn run_init_with_options(
+    config_path: &Path,
+    dotenv_path: &Path,
+    options: InitOptions,
+) -> Result<()> {
+    let existing = config_path.is_file();
+    let mut cfg = if existing {
         AppConfig::load(config_path).with_context(|| {
             format!(
                 "existing config {} is invalid; fix or back it up before running `dotdot init`",
@@ -211,63 +377,131 @@ pub fn run_init(config_path: &Path, dotenv_path: &Path, non_interactive: bool) -
 
     let detected_ip = detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
     let detected_ssh = discover_biscuit_host().unwrap_or_else(|| "biscuit".to_string());
+    let cli_wake_overrides = parse_wake_word_overrides(&options.wake_words)?;
 
-    let (lan_ip, port, backend, ssh_host, enable_wake_word, wake_phrase) = if non_interactive {
-        (
-            detected_ip,
-            cfg.bridge.port,
-            cfg.bridge.backend.clone(),
-            detected_ssh,
-            cfg.satellite.enable_wake_word,
-            cfg.satellite.wake_word_phrase.clone(),
-        )
-    } else {
-        println!("dotdot interactive setup");
-        println!("Detected LAN IPv4: {detected_ip}");
-        println!("Detected Echo Dot SSH host: {detected_ssh}");
-        println!();
+    let existing_assistants: Vec<BackendKind> = cfg.bridge.active_backends();
+    let default_assistants_str = existing_assistants
+        .iter()
+        .map(BackendKind::short_name)
+        .collect::<Vec<_>>()
+        .join(", ");
 
-        let ip = prompt_line("Bridge LAN IP / hostname for Echo Dot", &detected_ip)?;
-        let port_str = prompt_line("Bridge WebSocket port", &cfg.bridge.port.to_string())?;
-        let port: u16 = port_str
-            .parse()
-            .with_context(|| format!("invalid port `{port_str}`"))?;
-
-        let backend_default = cfg.bridge.backend.as_str();
-        let backend_raw = prompt_line(
-            "Voice backend (chatgpt-dot-call | modular-pipeline)",
-            backend_default,
-        )?;
-        let backend = match backend_raw.trim() {
-            "chatgpt-dot-call" => BackendKind::ChatgptDotCall,
-            "modular-pipeline" => BackendKind::ModularPipeline,
-            other => anyhow::bail!(
-                "unsupported backend `{other}`; expected `chatgpt-dot-call` or `modular-pipeline`"
-            ),
-        };
-
-        let ssh = prompt_line(
-            "Echo Dot SSH host (e.g. biscuit or biscuit-XXXX.local)",
-            &detected_ssh,
-        )?;
-        let wake = prompt_yes_no(
-            "Enable on-device wake word via sherpa-onnx?",
-            cfg.satellite.enable_wake_word,
-        )?;
-        let phrase = if wake {
-            prompt_line("Wake word phrase", &cfg.satellite.wake_word_phrase)?
+    let (lan_ip, port, selected_assistants, ssh_host, enable_wake_word, assistant_wake_words) =
+        if options.non_interactive {
+            let assistants = match &options.assistants {
+                Some(raw) => parse_assistants_list(raw)?,
+                None => existing_assistants,
+            };
+            let enable_wake = cfg.satellite.enable_wake_word
+                || assistants.len() > 1
+                || !cli_wake_overrides.is_empty();
+            let mut wake_pairs: Vec<(BackendKind, String)> = Vec::new();
+            for &kind in &assistants {
+                let phrase = cli_wake_overrides
+                    .get(&kind)
+                    .cloned()
+                    .unwrap_or_else(|| existing_wake_word_for_backend(&cfg, kind));
+                wake_pairs.push((kind, phrase));
+            }
+            (
+                detected_ip,
+                cfg.bridge.port,
+                assistants,
+                detected_ssh,
+                enable_wake,
+                wake_pairs,
+            )
         } else {
-            cfg.satellite.wake_word_phrase.clone()
-        };
-        (ip, port, backend, ssh, wake, phrase)
-    };
+            println!("dotdot interactive setup");
+            println!("Detected LAN IPv4: {detected_ip}");
+            println!("Detected Echo Dot SSH host: {detected_ssh}");
+            println!();
+            println!("Available voice assistants:");
+            for kind in BackendKind::all() {
+                println!(
+                    "  - {:<8} ({}, default wake word: \"{}\")",
+                    kind.short_name(),
+                    kind.display_name(),
+                    kind.default_wake_word()
+                );
+            }
+            println!();
 
+            let ip = prompt_line("Bridge LAN IP / hostname for Echo Dot", &detected_ip)?;
+            let port_str = prompt_line("Bridge WebSocket port", &cfg.bridge.port.to_string())?;
+            let port: u16 = port_str
+                .parse()
+                .with_context(|| format!("invalid port `{port_str}`"))?;
+
+            let assistants = match &options.assistants {
+                Some(raw) => parse_assistants_list(raw)?,
+                None => {
+                    let hint = available_assistants_hint();
+                    let raw = prompt_line(
+                        &format!(
+                            "Voice assistants (comma-separated: {hint}; first is Action-button default)"
+                        ),
+                        &default_assistants_str,
+                    )?;
+                    parse_assistants_list(&raw)?
+                }
+            };
+
+            let ssh = prompt_line(
+                "Echo Dot SSH host (e.g. biscuit or biscuit-XXXX.local)",
+                &detected_ssh,
+            )?;
+
+            let default_wake = cfg.satellite.enable_wake_word
+                || assistants.len() > 1
+                || !cli_wake_overrides.is_empty();
+            let wake = prompt_yes_no("Enable on-device wake words via sherpa-onnx?", default_wake)?;
+
+            let mut wake_pairs: Vec<(BackendKind, String)> = Vec::new();
+            for &kind in &assistants {
+                let default_phrase = cli_wake_overrides
+                    .get(&kind)
+                    .cloned()
+                    .unwrap_or_else(|| existing_wake_word_for_backend(&cfg, kind));
+                let phrase = if wake {
+                    prompt_line(
+                        &format!("Wake word for {}", kind.display_name()),
+                        &default_phrase,
+                    )?
+                } else {
+                    default_phrase
+                };
+                wake_pairs.push((kind, phrase));
+            }
+
+            (ip, port, assistants, ssh, wake, wake_pairs)
+        };
+
+    if let Some(kind) = cli_wake_overrides
+        .keys()
+        .find(|kind| !selected_assistants.contains(kind))
+    {
+        bail!(
+            "--wake-word specifies unselected assistant `{}`",
+            kind.short_name()
+        );
+    }
+    if !existing || !options.non_interactive {
+        cfg.satellite.bridge_url = format!("ws://{lan_ip}:{port}/ws");
+        cfg.deploy.ssh_host = ssh_host;
+    }
     cfg.bridge.port = port;
-    cfg.bridge.backend = backend;
-    cfg.satellite.bridge_url = format!("ws://{lan_ip}:{port}/ws");
-    cfg.satellite.enable_wake_word = enable_wake_word;
-    cfg.satellite.wake_word_phrase = wake_phrase;
-    cfg.deploy.ssh_host = ssh_host;
+    cfg.bridge.backend = selected_assistants[0];
+    let preserve_wake_settings = existing
+        && options.non_interactive
+        && options.assistants.is_none()
+        && cli_wake_overrides.is_empty();
+    if !preserve_wake_settings {
+        configure_wake_words(&mut cfg, enable_wake_word, &assistant_wake_words)?;
+        if !enable_wake_word && selected_assistants.len() == 1 && cli_wake_overrides.is_empty() {
+            cfg.bridge.routes.clear();
+        }
+    }
     cfg.validate()?;
 
     let generated = ensure_dotenv_token(dotenv_path, &cfg.bridge.auth_token_env)?;
@@ -293,20 +527,41 @@ pub fn run_init(config_path: &Path, dotenv_path: &Path, non_interactive: bool) -
         }
     );
     println!("Bridge URL:   {}", cfg.satellite.bridge_url);
-    println!("Backend:      {}", cfg.bridge.backend.as_str());
+    println!(
+        "Default:      {} (Action button)",
+        cfg.bridge.backend.as_str()
+    );
+    if cfg.satellite.enable_wake_word {
+        let route_summary = assistant_wake_words
+            .iter()
+            .map(|(k, p)| format!("\"{p}\" -> {}", k.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Wake words:   {route_summary}");
+    }
     println!("SSH target:   {}", cfg.deploy.ssh_host);
     println!();
     println!("Next steps:");
-    if cfg.bridge.backend == BackendKind::ChatgptDotCall {
-        println!("  1. dotdot login --config {}", config_path.display());
-        println!("  2. dotdot doctor --config {}", config_path.display());
-        println!("  3. dotdot deploy --config {}", config_path.display());
-        println!("  4. dotdot bridge --config {}", config_path.display());
-    } else {
-        println!("  1. dotdot doctor --config {}", config_path.display());
-        println!("  2. dotdot deploy --config {}", config_path.display());
-        println!("  3. dotdot bridge --config {}", config_path.display());
+    let mut step = 1usize;
+    if selected_assistants.contains(&BackendKind::ChatgptDotCall) {
+        println!(
+            "  {step}. dotdot login --config {}   # one-time ChatGPT Dot sign-in",
+            config_path.display()
+        );
+        step += 1;
     }
+    if selected_assistants.contains(&BackendKind::MuseGadgetCall) {
+        println!(
+            "  {step}. Pair Meta Muse once into {} (see docs/MUSE.md)",
+            cfg.resolve_muse_gadget_state_dir().display()
+        );
+        step += 1;
+    }
+    println!("  {step}. dotdot doctor --config {}", config_path.display());
+    step += 1;
+    println!("  {step}. dotdot deploy --config {}", config_path.display());
+    step += 1;
+    println!("  {step}. dotdot bridge --config {}", config_path.display());
 
     Ok(())
 }
@@ -357,5 +612,137 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(first_tok, second_tok);
+    }
+
+    #[test]
+    fn init_supports_multi_assistant_selection_and_custom_wake_words() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.local.toml");
+        let env_path = dir.path().join(".env");
+
+        run_init_with_options(
+            &cfg_path,
+            &env_path,
+            InitOptions {
+                non_interactive: true,
+                assistants: Some("dot, muse".to_string()),
+                wake_words: vec!["dot=hey jarvis".to_string(), "muse=hey buddy".to_string()],
+            },
+        )
+        .unwrap();
+
+        let loaded = AppConfig::load(&cfg_path).expect("multi-assistant config must validate");
+        assert_eq!(loaded.bridge.backend, BackendKind::ChatgptDotCall);
+        assert!(loaded.satellite.enable_wake_word);
+        assert_eq!(loaded.satellite.wake_word_phrase, "hey jarvis, hey buddy");
+        assert_eq!(
+            loaded
+                .bridge
+                .resolve_backend_for_keyword(Some("HEY JARVIS")),
+            BackendKind::ChatgptDotCall
+        );
+        assert_eq!(
+            loaded.bridge.resolve_backend_for_keyword(Some("HEY BUDDY")),
+            BackendKind::MuseGadgetCall
+        );
+        assert_eq!(
+            loaded.bridge.resolve_backend_for_keyword(None),
+            BackendKind::ChatgptDotCall
+        );
+    }
+
+    #[test]
+    fn rerunning_init_preserves_aliases_labels_and_tuning() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.local.toml");
+        let env = dir.path().join(".env");
+        let dot = "hey dot, okay dot :2 #0.2 @desk";
+        let muse = "hey muse!, hello music @music-room, hello muse @music-room";
+        run_init_with_options(
+            &path,
+            &env,
+            InitOptions {
+                non_interactive: true,
+                assistants: Some("dot,muse".into()),
+                wake_words: vec![format!("dot={dot}"), format!("muse={muse}")],
+            },
+        )
+        .unwrap();
+        run_init(&path, &env, true).unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(cfg.satellite.wake_word_phrase, format!("{dot}, {muse}"));
+        assert_eq!(cfg.bridge.routes.len(), 4);
+        assert_eq!(cfg.bridge.routes["desk"], BackendKind::ChatgptDotCall);
+        assert_eq!(cfg.bridge.routes["hey_muse"], BackendKind::MuseGadgetCall);
+        assert_eq!(cfg.bridge.routes["music_room"], BackendKind::MuseGadgetCall);
+
+        run_init_with_options(
+            &path,
+            &env,
+            InitOptions {
+                non_interactive: true,
+                wake_words: vec!["dot=hello computer".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updated = AppConfig::load(&path).unwrap();
+        assert_eq!(
+            updated.satellite.wake_word_phrase,
+            format!("hello computer, {muse}")
+        );
+        assert!(!updated.bridge.routes.contains_key("desk"));
+    }
+
+    #[test]
+    fn rejects_conflicting_labels_before_overwriting_config() {
+        let mut cfg = AppConfig::default();
+        let result = configure_wake_words(
+            &mut cfg,
+            true,
+            &[
+                (BackendKind::ChatgptDotCall, "hey dot".into()),
+                (BackendKind::MuseGadgetCall, "okay muse @Hey-Dot".into()),
+            ],
+        );
+        assert!(result.is_err());
+        assert!(cfg.bridge.routes.is_empty());
+    }
+
+    #[test]
+    fn init_keeps_tokenized_keywords_on_separate_lines() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.local.toml");
+        let env = dir.path().join(".env");
+        run_init_with_options(
+            &path,
+            &env,
+            InitOptions {
+                non_interactive: true,
+                assistants: Some("dot,muse".into()),
+                wake_words: vec![
+                    "dot=▁HE Y ▁DO T @desk".into(),
+                    "muse=▁HE Y ▁MU SE @music".into(),
+                ],
+            },
+        )
+        .unwrap();
+        run_init(&path, &env, true).unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(
+            cfg.satellite.wake_word_phrase,
+            "▁HE Y ▁DO T @desk\n▁HE Y ▁MU SE @music"
+        );
+        assert_eq!(cfg.bridge.routes["music"], BackendKind::MuseGadgetCall);
+    }
+
+    #[test]
+    fn parse_assistants_list_deduplicates_and_rejects_unknown() {
+        let parsed = parse_assistants_list("muse, dot, muse-gadget-call").unwrap();
+        assert_eq!(
+            parsed,
+            vec![BackendKind::MuseGadgetCall, BackendKind::ChatgptDotCall]
+        );
+        assert!(parse_assistants_list("unknown-ai").is_err());
     }
 }

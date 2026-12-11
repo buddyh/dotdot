@@ -6,10 +6,17 @@
 host = "0.0.0.0"
 port = 8765
 auth_token_env = "DOTDOT_TOKEN"
-# Voice backend: "chatgpt-dot-call" | "modular-pipeline"
+# Default voice backend (used by the physical Action button and unmatched triggers):
+#   "chatgpt-dot-call" | "muse-gadget-call" | "modular-pipeline"
 backend = "chatgpt-dot-call"
 idle_timeout_sec = 90
 max_call_duration_sec = 1800
+
+# Optional custom wake-word -> backend routing (keys match comma-separated phrases in
+# satellite.wake_word_phrase, normalized to lowercase with underscores):
+# [bridge.routes]
+# hey_dot = "chatgpt-dot-call"
+# hey_muse = "muse-gadget-call"
 
 [pipewire]
 mic_sink = "dotdot_mic_sink"
@@ -53,6 +60,19 @@ active_call = [
   'button[aria-label*="End call" i]',
 ]
 
+[backends.muse_gadget_call]
+# Directory containing paired Muse Gadget credentials (identity.json, pairing.json, optional sdk_token)
+state_dir = "~/.config/dotdot/musegadget"
+# Optional exact leased VM ID (auto-selects preferred/default VM when empty)
+vm_id = ""
+# Optional conversation thread ID
+thread_id = ""
+app_id = "hatch-web"
+sdk_token_env = "MUSEGADGET_SDK_TOKEN"
+half_duplex = false
+speaking_rms_threshold = 300.0
+speaking_hold_ms = 350
+
 [backends.modular_pipeline]
 vad_rms_threshold = 450.0
 vad_silence_ms = 900
@@ -88,7 +108,7 @@ wake_word_model = "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3
 wake_word_phrase = "hey dot"
 wake_word_threshold = 0.25
 wake_word_score = 1.5
-wake_word_threads = 2
+wake_word_threads = 1
 play_earcons = true
 
 [deploy]
