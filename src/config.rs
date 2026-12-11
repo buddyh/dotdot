@@ -25,21 +25,90 @@ pub enum ConfigError {
     SecretMissing { env_var: String, hint: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
     #[default]
     ChatgptDotCall,
+    MuseGadgetCall,
     ModularPipeline,
 }
 
 impl BackendKind {
+    /// Ordered list of supported voice backends (used by `dotdot init` and help output).
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::ChatgptDotCall,
+            Self::MuseGadgetCall,
+            Self::ModularPipeline,
+        ]
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ChatgptDotCall => "chatgpt-dot-call",
+            Self::MuseGadgetCall => "muse-gadget-call",
             Self::ModularPipeline => "modular-pipeline",
         }
     }
+
+    /// Short CLI/setup alias for this backend (e.g. `"dot"`, `"muse"`, `"modular"`).
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            Self::ChatgptDotCall => "dot",
+            Self::MuseGadgetCall => "muse",
+            Self::ModularPipeline => "modular",
+        }
+    }
+
+    /// Human-friendly name shown in interactive setup and diagnostics.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::ChatgptDotCall => "ChatGPT Dot",
+            Self::MuseGadgetCall => "Meta Muse",
+            Self::ModularPipeline => "Modular API Pipeline",
+        }
+    }
+
+    /// Default hands-free wake-word phrase for this backend.
+    pub fn default_wake_word(&self) -> &'static str {
+        match self {
+            Self::ChatgptDotCall => "hey dot",
+            Self::MuseGadgetCall => "hey muse",
+            Self::ModularPipeline => "hey assistant",
+        }
+    }
+
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chatgpt-dot-call" | "chatgpt_dot_call" | "chatgpt" | "dot" => {
+                Some(Self::ChatgptDotCall)
+            }
+            "muse-gadget-call" | "muse_gadget_call" | "muse-api" | "muse" => {
+                Some(Self::MuseGadgetCall)
+            }
+            "modular-pipeline" | "modular_pipeline" | "modular" => Some(Self::ModularPipeline),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalize a wake-word keyword/label for route map lookups (e.g. `"Hey Muse"` -> `"hey_muse"`).
+pub fn normalize_route_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+        .replace('-', "_")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +118,9 @@ pub struct BridgeConfig {
     pub port: u16,
     pub auth_token_env: String,
     pub backend: BackendKind,
+    /// Optional wake-word label -> backend route overrides (e.g. `hey_dot = "chatgpt-dot-call"`,
+    /// `hey_muse = "muse-gadget-call"`). Unmatched triggers and Action button presses use `backend`.
+    pub routes: HashMap<String, BackendKind>,
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
 }
@@ -60,9 +132,47 @@ impl Default for BridgeConfig {
             port: 8765,
             auth_token_env: "DOTDOT_TOKEN".to_string(),
             backend: BackendKind::ChatgptDotCall,
+            routes: HashMap::new(),
             idle_timeout_sec: 90,
             max_call_duration_sec: 1800,
         }
+    }
+}
+
+impl BridgeConfig {
+    /// Resolve which backend should handle a trigger with optional wake-word `keyword`.
+    pub fn resolve_backend_for_keyword(&self, keyword: Option<&str>) -> BackendKind {
+        let Some(raw) = keyword else {
+            return self.backend;
+        };
+        let norm = normalize_route_key(raw);
+        if norm.is_empty() {
+            return self.backend;
+        }
+        if let Some(kind) = self.routes.get(&norm) {
+            return *kind;
+        }
+        for (k, kind) in &self.routes {
+            if normalize_route_key(k) == norm {
+                return *kind;
+            }
+        }
+        self.backend
+    }
+
+    /// Return all unique backends referenced by `bridge.backend` and `bridge.routes`,
+    /// with the default backend first.
+    pub fn active_backends(&self) -> Vec<BackendKind> {
+        let mut out = vec![self.backend];
+        let mut extra: Vec<BackendKind> = self.routes.values().copied().collect();
+        extra.sort();
+        extra.dedup();
+        for kind in extra {
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        }
+        out
     }
 }
 
@@ -203,10 +313,45 @@ impl Default for ModularPipelineConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MuseGadgetCallConfig {
+    /// Directory containing paired Muse Gadget credentials (`identity.json`, `pairing.json`, optional `sdk_token`).
+    pub state_dir: String,
+    /// Optional exact leased VM ID. When empty, uses `preferred_vm_id` from pairing or the account default VM.
+    pub vm_id: String,
+    /// Optional Muse thread ID to target a specific conversation.
+    pub thread_id: String,
+    /// Noise upgrade app_id (`"hatch-web"` or positive int64).
+    pub app_id: String,
+    /// Environment variable name for the Muse Gadget SDK token (`mgst_...`), used on token refresh.
+    pub sdk_token_env: String,
+    /// Gate microphone uplink while Muse is speaking (Echo Dot `call.sock` already provides AEC, so false is default).
+    pub half_duplex: bool,
+    pub speaking_rms_threshold: f64,
+    pub speaking_hold_ms: u64,
+}
+
+impl Default for MuseGadgetCallConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: "~/.config/dotdot/musegadget".to_string(),
+            vm_id: String::new(),
+            thread_id: String::new(),
+            app_id: "hatch-web".to_string(),
+            sdk_token_env: "MUSEGADGET_SDK_TOKEN".to_string(),
+            half_duplex: false,
+            speaking_rms_threshold: 300.0,
+            speaking_hold_ms: 350,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BackendsConfig {
     pub chatgpt_dot_call: ChatGptDotCallConfig,
+    pub muse_gadget_call: MuseGadgetCallConfig,
     pub modular_pipeline: ModularPipelineConfig,
 }
 
@@ -254,7 +399,7 @@ impl Default for SatelliteConfig {
             wake_word_phrase: "hey dot".to_string(),
             wake_word_threshold: 0.25,
             wake_word_score: 1.5,
-            wake_word_threads: 2,
+            wake_word_threads: 1,
             play_earcons: true,
         }
     }
@@ -368,7 +513,15 @@ impl AppConfig {
     }
 
     pub fn resolve_profile_dir(&self) -> PathBuf {
-        let raw = expand_tilde(&self.backends.chatgpt_dot_call.profile_dir);
+        self.resolve_relative_path(&self.backends.chatgpt_dot_call.profile_dir)
+    }
+
+    pub fn resolve_muse_gadget_state_dir(&self) -> PathBuf {
+        self.resolve_relative_path(&self.backends.muse_gadget_call.state_dir)
+    }
+
+    fn resolve_relative_path(&self, raw_path: &str) -> PathBuf {
+        let raw = expand_tilde(raw_path);
         if raw.is_absolute() {
             return raw;
         }
@@ -378,6 +531,11 @@ impl AppConfig {
             return parent.join(raw);
         }
         raw
+    }
+
+    /// Return isolated PipeWire node names for browser-based backends.
+    pub fn pipewire_for_backend(&self, _kind: BackendKind) -> PipeWireConfig {
+        self.pipewire.clone()
     }
 
     pub fn resolve_bridge_token(&self, dotenv_path: Option<&Path>) -> Result<String, ConfigError> {

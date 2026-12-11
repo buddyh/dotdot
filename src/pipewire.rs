@@ -166,7 +166,7 @@ impl PipeWireBus {
                 &format!("--rate={}", self.cfg.sample_rate),
                 &format!("--channels={}", self.cfg.channels),
                 "--format=s16le",
-                "--latency-msec=40",
+                "--latency-msec=20",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -190,7 +190,7 @@ impl PipeWireBus {
                 &format!("--rate={}", self.cfg.sample_rate),
                 &format!("--channels={}", self.cfg.channels),
                 "--format=s16le",
-                "--latency-msec=40",
+                "--latency-msec=20",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

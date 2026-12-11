@@ -7,13 +7,13 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use dotdot_bridge::backends::chatgpt_dot::{probe_selectors, run_interactive_login};
-use dotdot_bridge::backends::create_backend;
+use dotdot_bridge::backends::create_backends;
 use dotdot_bridge::bridge::deploy::run_deploy;
 use dotdot_bridge::bridge::doctor::run_doctor;
-use dotdot_bridge::bridge::init::run_init;
+use dotdot_bridge::bridge::init::{InitOptions, run_init_with_options};
 use dotdot_bridge::bridge::server::BridgeServer;
 use dotdot_bridge::bridge::service::run_install_service;
-use dotdot_bridge::config::{AppConfig, resolve_dotenv_path};
+use dotdot_bridge::config::{AppConfig, BackendKind, resolve_dotenv_path};
 use dotdot_bridge::satellite::{run_satellite_check, run_satellite_daemon};
 
 #[derive(Parser, Debug)]
@@ -33,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Guided setup: generates .env token and config.local.toml.
+    /// Guided setup: generates .env token, selects assistants & custom wake words, and writes config.local.toml.
     Init {
         #[arg(long, default_value = "config.local.toml")]
         config: PathBuf,
@@ -42,13 +42,19 @@ enum Commands {
         /// Accept detected defaults without prompting.
         #[arg(long)]
         non_interactive: bool,
+        /// Comma-separated voice assistants to enable (e.g. `dot`, `muse`, `dot,muse`, `modular`).
+        #[arg(long)]
+        assistants: Option<String>,
+        /// Custom wake-word mappings (`backend=phrase`, repeatable, e.g. `--wake-word dot="hey jarvis" --wake-word muse="hey muse"`).
+        #[arg(long = "wake-word")]
+        wake_words: Vec<String>,
     },
     /// Open visible Chrome for one-time ChatGPT Dot sign-in.
     Login {
         #[arg(long, default_value = "config.local.toml")]
         config: PathBuf,
     },
-    /// Check config, secrets, PipeWire, Chrome profile, selectors, and SSH reachability.
+    /// Check config, secrets, PipeWire, Chrome profile, Muse pairing, selectors, and SSH reachability.
     Doctor {
         #[arg(long, default_value = "config.local.toml")]
         config: PathBuf,
@@ -175,13 +181,33 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             config,
             dotenv,
             non_interactive,
+            assistants,
+            wake_words,
         } => {
-            run_init(&config, &dotenv, non_interactive)?;
+            run_init_with_options(
+                &config,
+                &dotenv,
+                InitOptions {
+                    non_interactive,
+                    assistants,
+                    wake_words,
+                },
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Login { config } => {
             let cfg = AppConfig::load(&config)?;
-            run_interactive_login(&cfg).await?;
+            let active = cfg.bridge.active_backends();
+            if active.contains(&BackendKind::ChatgptDotCall) {
+                run_interactive_login(&cfg).await?;
+            } else if active.contains(&BackendKind::MuseGadgetCall) {
+                anyhow::bail!(
+                    "`muse-gadget-call` uses paired Muse Gadget SDK credentials in {} (no Chrome login needed); see docs/MUSE.md to pair via `musegadget pair`",
+                    cfg.resolve_muse_gadget_state_dir().display()
+                );
+            } else {
+                anyhow::bail!("`modular-pipeline` does not require browser login");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Doctor {
@@ -193,10 +219,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let cfg = AppConfig::load(&config)?;
             let dotenv_path = resolve_dotenv_path(&config, dotenv.as_deref());
-            if let Some(override_dir) = profile_override
-                && check_selectors
-            {
-                let report = probe_selectors(&cfg, Some(override_dir)).await?;
+            if check_selectors && profile_override.is_some() {
+                let report = probe_selectors(&cfg, profile_override).await?;
                 println!(
                     "Selector probe: url={} authenticated={} call_button={:?} active_call={:?}",
                     report.url,
@@ -236,8 +260,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = AppConfig::load(&config)?;
             let dotenv_path = resolve_dotenv_path(&config, dotenv.as_deref());
             let token = cfg.resolve_bridge_token(dotenv_path.as_deref())?;
-            let backend = create_backend(cfg.clone(), dotenv_path);
-            let server = BridgeServer::new(cfg, token, backend);
+            let backends = create_backends(&cfg, dotenv_path);
+            let server = BridgeServer::new_routed(cfg, token, backends);
             server.run().await?;
             Ok(ExitCode::SUCCESS)
         }

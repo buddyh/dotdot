@@ -99,14 +99,21 @@ if [ ! -f "${TMPDIR}/dotdot" ]; then
 fi
 
 mkdir -p "${INSTALL_DIR}"
+PREV_VERSION=""
+if [ -x "${INSTALL_DIR}/dotdot" ]; then
+    PREV_VERSION="$("${INSTALL_DIR}/dotdot" --version 2>/dev/null || true)"
+fi
+
 TMP_BIN="${INSTALL_DIR}/.dotdot.tmp.$$"
 cp "${TMPDIR}/dotdot" "${TMP_BIN}"
 chmod 0755 "${TMP_BIN}"
 mv -f "${TMP_BIN}" "${INSTALL_DIR}/dotdot"
 
-log "Installed dotdot to ${INSTALL_DIR}/dotdot"
-if "${INSTALL_DIR}/dotdot" --version >/dev/null 2>&1; then
-    "${INSTALL_DIR}/dotdot" --version
+NEW_VERSION="$("${INSTALL_DIR}/dotdot" --version 2>/dev/null || true)"
+if [ -n "${PREV_VERSION}" ]; then
+    log "Upgraded dotdot in ${INSTALL_DIR}/dotdot (${PREV_VERSION} -> ${NEW_VERSION})"
+else
+    log "Installed dotdot to ${INSTALL_DIR}/dotdot (${NEW_VERSION})"
 fi
 
 case ":${PATH:-}:" in
@@ -120,4 +127,11 @@ case ":${PATH:-}:" in
 esac
 
 log ""
-log "Next step: run 'dotdot init' to configure your bridge and Echo Dot."
+if [ -n "${PREV_VERSION}" ]; then
+    log "Upgrade complete. Your existing config, .env, browser profile, and wake-word models are untouched."
+    log "Next steps to finish upgrading your host bridge and Echo Dot:"
+    log "  1. systemctl --user restart dotdot-bridge   # if running as a systemd user service"
+    log "  2. dotdot deploy                            # push the matching aarch64 binary to your Echo Dot"
+else
+    log "Next step: run 'dotdot init' to configure your bridge, voice assistants, and Echo Dot."
+fi

@@ -196,7 +196,9 @@ pub async fn run_doctor(
         );
     }
 
-    let needs_browser_audio = config.bridge.backend == BackendKind::ChatgptDotCall;
+    let active = config.bridge.active_backends();
+    let uses_dot = active.contains(&BackendKind::ChatgptDotCall);
+    let needs_browser_audio = uses_dot;
 
     // 3. PipeWire tools (pactl, pacat) and live audio daemon check.
     let has_pactl = command_exists("pactl");
@@ -250,7 +252,7 @@ pub async fn run_doctor(
         ),
     }
 
-    // 5. Chrome profile directory.
+    // 5. Chrome profile directory (ChatGPT Dot).
     let profile_dir = config.resolve_profile_dir();
     if profile_dir.is_dir() {
         let has_default =
@@ -264,7 +266,7 @@ pub async fn run_doctor(
         } else {
             report.push(
                 "profile-dir",
-                if needs_browser_audio {
+                if uses_dot {
                     CheckStatus::Warn
                 } else {
                     CheckStatus::Skip
@@ -278,7 +280,7 @@ pub async fn run_doctor(
     } else {
         report.push(
             "profile-dir",
-            if needs_browser_audio {
+            if uses_dot {
                 CheckStatus::Warn
             } else {
                 CheckStatus::Skip
@@ -290,52 +292,81 @@ pub async fn run_doctor(
         );
     }
 
+    // 5b. Paired Muse Gadget API credentials, when configured.
+    if active.contains(&BackendKind::MuseGadgetCall) {
+        let state_dir = config.resolve_muse_gadget_state_dir();
+        match crate::backends::muse_gadget::load_pairing_state(&state_dir) {
+            Ok((_, pairing)) => report.push(
+                "muse-gadget",
+                CheckStatus::Ok,
+                format!(
+                    "{} (paired node_id={})",
+                    state_dir.display(),
+                    pairing.node_id
+                ),
+            ),
+            Err(err) => report.push(
+                "muse-gadget",
+                CheckStatus::Fail,
+                format!("{} ({err})", state_dir.display()),
+            ),
+        }
+    }
+
     // 6. Optional headless CDP selector probe (--check-selectors).
     if check_selectors {
-        match chatgpt_dot::probe_selectors(config, None).await {
-            Ok(probe) => {
-                if !probe.authenticated {
-                    report.push(
-                        "selectors",
-                        CheckStatus::Fail,
-                        format!("redirected to auth ({}); run `dotdot login`", probe.url),
-                    );
-                } else if let Some(sel) = probe.matched_call_button {
-                    report.push(
-                        "selectors",
-                        CheckStatus::Ok,
-                        format!(
-                            "authenticated at {}; matched call button `{sel}`",
-                            probe.url
-                        ),
-                    );
-                } else if let Some(sel) = probe.matched_active_call {
-                    report.push(
-                        "selectors",
-                        CheckStatus::Ok,
-                        format!(
-                            "authenticated at {}; active call control `{sel}`",
-                            probe.url
-                        ),
-                    );
-                } else {
-                    report.push(
-                        "selectors",
-                        CheckStatus::Fail,
-                        format!(
-                            "authenticated at {}, but no configured call_button/active_call selector matched",
-                            probe.url
-                        ),
-                    );
+        if uses_dot {
+            match chatgpt_dot::probe_selectors(config, None).await {
+                Ok(probe) => {
+                    if !probe.authenticated {
+                        report.push(
+                            "selectors",
+                            CheckStatus::Fail,
+                            format!("redirected to auth ({}); run `dotdot login`", probe.url),
+                        );
+                    } else if let Some(sel) = probe.matched_call_button {
+                        report.push(
+                            "selectors",
+                            CheckStatus::Ok,
+                            format!(
+                                "authenticated at {}; matched call button `{sel}`",
+                                probe.url
+                            ),
+                        );
+                    } else if let Some(sel) = probe.matched_active_call {
+                        report.push(
+                            "selectors",
+                            CheckStatus::Ok,
+                            format!(
+                                "authenticated at {}; active call control `{sel}`",
+                                probe.url
+                            ),
+                        );
+                    } else {
+                        report.push(
+                            "selectors",
+                            CheckStatus::Fail,
+                            format!(
+                                "authenticated at {}, but no configured call_button/active_call selector matched",
+                                probe.url
+                            ),
+                        );
+                    }
                 }
+                Err(err) => report.push("selectors", CheckStatus::Fail, err.to_string()),
             }
-            Err(err) => report.push("selectors", CheckStatus::Fail, err.to_string()),
+        } else {
+            report.push(
+                "selectors",
+                CheckStatus::Skip,
+                "no browser-based backend configured".to_string(),
+            );
         }
     } else {
         report.push(
             "selectors",
             CheckStatus::Skip,
-            "not run (pass --check-selectors to probe ChatGPT Dot DOM)".to_string(),
+            "not run (pass --check-selectors to probe browser voice DOM)".to_string(),
         );
     }
 

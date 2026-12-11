@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tracing::{debug, info, warn};
 
 use crate::backends::{BackendError, BackendEvent, VoiceBackend};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, BackendKind};
 use crate::protocol::{
     AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, PROTOCOL_VERSION, SessionState,
     TriggerAction, compute_pcm16_rms,
@@ -48,6 +49,7 @@ struct ActiveClient {
 
 struct CallTracking {
     call_active: bool,
+    active_backend: Option<BackendKind>,
     session_state: SessionState,
     call_started_at: Option<Instant>,
     last_activity_at: Instant,
@@ -55,7 +57,8 @@ struct CallTracking {
 
 struct SharedState {
     config: AppConfig,
-    backend: Arc<dyn VoiceBackend>,
+    default_backend_kind: BackendKind,
+    backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     /// Single-call mutex serializing start_call / stop_call transitions.
     call_mutex: Mutex<()>,
     tracking: Mutex<CallTracking>,
@@ -71,6 +74,19 @@ impl SharedState {
             channels: self.config.pipewire.channels,
             frame_ms: self.config.pipewire.frame_ms,
         }
+    }
+
+    fn backend_for_kind(&self, kind: BackendKind) -> Arc<dyn VoiceBackend> {
+        self.backends
+            .get(&kind)
+            .or_else(|| self.backends.get(&self.default_backend_kind))
+            .or_else(|| self.backends.values().next())
+            .expect("BridgeServer must have at least one backend")
+            .clone()
+    }
+
+    fn default_backend_name(&self) -> &'static str {
+        self.backend_for_kind(self.default_backend_kind).name()
     }
 
     async fn send_to_active_client(&self, msg: Message) {
@@ -97,14 +113,27 @@ impl SharedState {
         tracking.last_activity_at = Instant::now();
     }
 
-    async fn start_call_locked(&self, source_label: &str) {
+    async fn start_call_locked(&self, source_label: &str, keyword: Option<&str>) {
         let _guard = self.call_mutex.lock().await;
+        let requested_kind = self.config.bridge.resolve_backend_for_keyword(keyword);
+        let target_kind = if self.backends.contains_key(&requested_kind) {
+            requested_kind
+        } else {
+            self.default_backend_kind
+        };
+        let backend = self.backend_for_kind(target_kind);
+
         {
             let mut tracking = self.tracking.lock().await;
             if tracking.call_active {
-                debug!(source = source_label, "Call already active; ignoring start");
+                debug!(
+                    source = source_label,
+                    keyword = keyword.unwrap_or(""),
+                    "Call already active; ignoring start"
+                );
                 return;
             }
+            tracking.active_backend = Some(target_kind);
             tracking.session_state = SessionState::Connecting;
             tracking.last_activity_at = Instant::now();
         }
@@ -115,10 +144,11 @@ impl SharedState {
         })
         .await;
 
-        match self.backend.start_call().await {
+        match backend.start_call().await {
             Ok(()) => {
                 let mut tracking = self.tracking.lock().await;
                 tracking.call_active = true;
+                tracking.active_backend = Some(target_kind);
                 tracking.call_started_at = Some(Instant::now());
                 tracking.last_activity_at = Instant::now();
                 if tracking.session_state == SessionState::Connecting {
@@ -126,12 +156,19 @@ impl SharedState {
                 }
                 info!(
                     source = source_label,
-                    backend = self.backend.name(),
+                    keyword = keyword.unwrap_or(""),
+                    backend = backend.name(),
                     "Voice call started"
                 );
             }
             Err(err) => {
-                warn!(%err, source = source_label, "Failed to start call");
+                warn!(
+                    %err,
+                    source = source_label,
+                    keyword = keyword.unwrap_or(""),
+                    backend = backend.name(),
+                    "Failed to start call"
+                );
                 let code = match &err {
                     BackendError::Auth(_) => "auth_required",
                     BackendError::Unavailable(_) => "backend_unavailable",
@@ -140,6 +177,7 @@ impl SharedState {
                 {
                     let mut tracking = self.tracking.lock().await;
                     tracking.call_active = false;
+                    tracking.active_backend = None;
                     tracking.call_started_at = None;
                     tracking.session_state = SessionState::Idle;
                 }
@@ -159,31 +197,41 @@ impl SharedState {
 
     async fn stop_call_locked(&self, reason: String) {
         let _guard = self.call_mutex.lock().await;
-        let was_active = {
+        let (was_active, active_kind) = {
             let tracking = self.tracking.lock().await;
-            tracking.call_active || tracking.session_state.is_active()
+            (
+                tracking.call_active || tracking.session_state.is_active(),
+                tracking.active_backend.unwrap_or(self.default_backend_kind),
+            )
         };
         if !was_active {
             return;
         }
-        if let Err(err) = self.backend.stop_call(reason.clone()).await {
-            warn!(%err, %reason, "Error stopping call");
+        let backend = self.backend_for_kind(active_kind);
+        if let Err(err) = backend.stop_call(reason.clone()).await {
+            warn!(%err, %reason, backend = backend.name(), "Error stopping call");
         }
         let mut tracking = self.tracking.lock().await;
         tracking.call_active = false;
+        tracking.active_backend = None;
         tracking.call_started_at = None;
         tracking.session_state = SessionState::Idle;
-        info!(%reason, "Voice call stopped");
+        info!(%reason, backend = backend.name(), "Voice call stopped");
     }
 
-    async fn handle_trigger(&self, action: TriggerAction, source_label: &str) {
+    async fn handle_trigger(
+        &self,
+        action: TriggerAction,
+        source_label: &str,
+        keyword: Option<&str>,
+    ) {
         let is_active = {
             let tracking = self.tracking.lock().await;
             tracking.call_active
         };
         match action {
             TriggerAction::Start => {
-                self.start_call_locked(source_label).await;
+                self.start_call_locked(source_label, keyword).await;
             }
             TriggerAction::Stop => {
                 self.stop_call_locked(format!("trigger_stop:{source_label}"))
@@ -194,7 +242,7 @@ impl SharedState {
                     self.stop_call_locked(format!("trigger_toggle:{source_label}"))
                         .await;
                 } else {
-                    self.start_call_locked(source_label).await;
+                    self.start_call_locked(source_label, keyword).await;
                 }
             }
         }
@@ -204,15 +252,29 @@ impl SharedState {
 pub struct BridgeServer {
     config: AppConfig,
     token: String,
-    backend: Arc<dyn VoiceBackend>,
+    backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
 }
 
 impl BridgeServer {
     pub fn new(config: AppConfig, token: String, backend: Arc<dyn VoiceBackend>) -> Self {
+        let mut backends = HashMap::new();
+        backends.insert(config.bridge.backend, backend);
         Self {
             config,
             token,
-            backend,
+            backends,
+        }
+    }
+
+    pub fn new_routed(
+        config: AppConfig,
+        token: String,
+        backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
+    ) -> Self {
+        Self {
+            config,
+            token,
+            backends,
         }
     }
 
@@ -252,24 +314,47 @@ impl BridgeServer {
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<()> {
         let local_addr = listener.local_addr()?;
-        let (backend_tx, mut backend_rx) = mpsc::channel::<BackendEvent>(BACKEND_EVENT_CAPACITY);
-        self.backend
-            .start(backend_tx)
-            .await
-            .context("failed to start voice backend")?;
+        let (tagged_tx, mut tagged_rx) =
+            mpsc::channel::<(BackendKind, BackendEvent)>(BACKEND_EVENT_CAPACITY);
+        let mut forward_tasks = Vec::new();
+
+        let mut started_names = Vec::new();
+        for (&kind, backend) in &self.backends {
+            let (tx, mut rx) = mpsc::channel::<BackendEvent>(BACKEND_EVENT_CAPACITY);
+            backend
+                .start(tx)
+                .await
+                .with_context(|| format!("failed to start voice backend `{}`", backend.name()))?;
+            started_names.push(backend.name());
+            let tagged_tx_clone = tagged_tx.clone();
+            forward_tasks.push(tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if tagged_tx_clone.send((kind, ev)).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(tagged_tx);
+        started_names.sort_unstable();
 
         info!(
             addr = %local_addr,
-            backend = self.backend.name(),
+            default_backend = self.config.bridge.backend.as_str(),
+            backends = ?started_names,
+            routes = ?self.config.bridge.routes,
             "dotdot bridge listening for satellite WebSocket connections"
         );
 
+        let default_backend_kind = self.config.bridge.backend;
         let shared = Arc::new(SharedState {
             config: self.config.clone(),
-            backend: Arc::clone(&self.backend),
+            default_backend_kind,
+            backends: self.backends.clone(),
             call_mutex: Mutex::new(()),
             tracking: Mutex::new(CallTracking {
                 call_active: false,
+                active_backend: None,
                 session_state: SessionState::Idle,
                 call_started_at: None,
                 last_activity_at: Instant::now(),
@@ -282,9 +367,16 @@ impl BridgeServer {
         let event_shared = Arc::clone(&shared);
         let event_task = tokio::spawn(async move {
             let mut downlink_seq: u32 = 0;
-            while let Some(ev) = backend_rx.recv().await {
+            while let Some((origin_kind, ev)) = tagged_rx.recv().await {
                 match ev {
                     BackendEvent::DownlinkPcm(pcm) => {
+                        let is_origin_active = {
+                            let tracking = event_shared.tracking.lock().await;
+                            tracking.active_backend == Some(origin_kind)
+                        };
+                        if !is_origin_active {
+                            continue;
+                        }
                         if compute_pcm16_rms(&pcm) >= ACTIVITY_RMS_THRESHOLD {
                             event_shared.touch_activity().await;
                         }
@@ -299,19 +391,28 @@ impl BridgeServer {
                             .await;
                     }
                     BackendEvent::State { state, reason } => {
-                        {
+                        let should_forward = {
                             let mut tracking = event_shared.tracking.lock().await;
-                            tracking.session_state = state;
-                            if state == SessionState::Idle {
-                                tracking.call_active = false;
-                                tracking.call_started_at = None;
-                            } else if state == SessionState::Speaking {
-                                tracking.last_activity_at = Instant::now();
+                            let matches_active = tracking.active_backend == Some(origin_kind)
+                                || (state == SessionState::Idle
+                                    && tracking.active_backend.is_none());
+                            if matches_active {
+                                tracking.session_state = state;
+                                if state == SessionState::Idle {
+                                    tracking.call_active = false;
+                                    tracking.active_backend = None;
+                                    tracking.call_started_at = None;
+                                } else if state == SessionState::Speaking {
+                                    tracking.last_activity_at = Instant::now();
+                                }
                             }
+                            matches_active
+                        };
+                        if should_forward {
+                            event_shared
+                                .send_control_to_active(ControlMessage::State { state, reason })
+                                .await;
                         }
-                        event_shared
-                            .send_control_to_active(ControlMessage::State { state, reason })
-                            .await;
                     }
                     BackendEvent::Earcon(name) => {
                         event_shared
@@ -386,7 +487,12 @@ impl BridgeServer {
         watchdog_task.abort();
         shared.stop_call_locked("bridge_shutdown".to_string()).await;
         shared.active_client.lock().await.take();
-        self.backend.shutdown().await;
+        for backend in self.backends.values() {
+            backend.shutdown().await;
+        }
+        for handle in forward_tasks {
+            handle.abort();
+        }
         event_task.abort();
         Ok(())
     }
@@ -477,13 +583,15 @@ async fn handle_connection(
                         muted,
                         "Satellite Hello received"
                     );
-                    if let Err(err) = shared.backend.set_muted(muted).await {
-                        warn!(%err, "Failed to sync initial mute state");
+                    for backend in shared.backends.values() {
+                        if let Err(err) = backend.set_muted(muted).await {
+                            warn!(%err, backend = backend.name(), "Failed to sync initial mute state");
+                        }
                     }
                     let session_state = shared.tracking.lock().await.session_state;
                     let welcome = ControlMessage::Welcome {
                         protocol_version: PROTOCOL_VERSION,
-                        backend: shared.backend.name().to_string(),
+                        backend: shared.default_backend_name().to_string(),
                         session_state,
                         audio_format: shared.audio_format(),
                     };
@@ -491,17 +599,25 @@ async fn handle_connection(
                         let _ = out_tx.send(Message::Text(json.into())).await;
                     }
                 }
-                Ok(ControlMessage::Trigger { action, source }) => {
+                Ok(ControlMessage::Trigger {
+                    action,
+                    source,
+                    keyword,
+                }) => {
                     let source_label = format!("{source:?}").to_ascii_lowercase();
                     let shared_clone = Arc::clone(&shared);
                     tokio::spawn(async move {
-                        shared_clone.handle_trigger(action, &source_label).await;
+                        shared_clone
+                            .handle_trigger(action, &source_label, keyword.as_deref())
+                            .await;
                     });
                 }
                 Ok(ControlMessage::Mute { muted }) => {
-                    debug!(client_id, muted, "Forwarding mute update to backend");
-                    if let Err(err) = shared.backend.set_muted(muted).await {
-                        warn!(%err, "Failed to forward mute state");
+                    debug!(client_id, muted, "Forwarding mute update to backends");
+                    for backend in shared.backends.values() {
+                        if let Err(err) = backend.set_muted(muted).await {
+                            warn!(%err, backend = backend.name(), "Failed to forward mute state");
+                        }
                     }
                 }
                 Ok(ControlMessage::Ping { ts }) => {
@@ -533,8 +649,20 @@ async fn handle_connection(
                     if compute_pcm16_rms(&frame.pcm) >= ACTIVITY_RMS_THRESHOLD {
                         shared.touch_activity().await;
                     }
-                    if let Err(err) = shared.backend.send_uplink_pcm(frame.pcm).await {
-                        debug!(client_id, %err, "Failed forwarding uplink PCM to backend");
+                    let active_kind = {
+                        let tracking = shared.tracking.lock().await;
+                        tracking.active_backend
+                    };
+                    if let Some(kind) = active_kind {
+                        let backend = shared.backend_for_kind(kind);
+                        if let Err(err) = backend.send_uplink_pcm(frame.pcm).await {
+                            debug!(
+                                client_id,
+                                backend = backend.name(),
+                                %err,
+                                "Failed forwarding uplink PCM to backend"
+                            );
+                        }
                     }
                 }
                 Ok(frame) => {
@@ -803,6 +931,7 @@ mod tests {
             ControlMessage::Trigger {
                 action: TriggerAction::Start,
                 source: TriggerSource::Button,
+                keyword: None,
             }
             .to_json()
             .unwrap()
@@ -860,6 +989,7 @@ mod tests {
             ControlMessage::Trigger {
                 action: TriggerAction::Stop,
                 source: TriggerSource::Button,
+                keyword: None,
             }
             .to_json()
             .unwrap()
@@ -880,6 +1010,99 @@ mod tests {
             },
             other => panic!("expected text State frame, got {other:?}"),
         }
+
+        let _ = ws.close(None).await;
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_routes_triggers_by_wake_word_keyword() {
+        let mut cfg = AppConfig::default();
+        cfg.bridge.host = "127.0.0.1".to_string();
+        cfg.bridge.port = 0;
+        cfg.bridge.backend = BackendKind::ChatgptDotCall;
+        cfg.bridge
+            .routes
+            .insert("hey_dot".to_string(), BackendKind::ChatgptDotCall);
+        cfg.bridge
+            .routes
+            .insert("hey_muse".to_string(), BackendKind::MuseGadgetCall);
+
+        let dot_backend = Arc::new(FakeBackend::new());
+        let muse_backend = Arc::new(FakeBackend::new());
+        let mut backends: HashMap<BackendKind, Arc<dyn VoiceBackend>> = HashMap::new();
+        backends.insert(BackendKind::ChatgptDotCall, dot_backend.clone());
+        backends.insert(BackendKind::MuseGadgetCall, muse_backend.clone());
+
+        let token = "route-test-token".to_string();
+        let server = BridgeServer::new_routed(cfg, token.clone(), backends);
+        let listener = server.bind().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            server
+                .run_with_listener(listener, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        req.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let (mut ws, _) = connect_async(req).await.unwrap();
+
+        // Trigger with keyword "hey_muse" -> activates Muse backend only.
+        ws.send(Message::Text(
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::WakeWord,
+                keyword: Some("hey_muse".to_string()),
+            }
+            .to_json()
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(t) = msg
+                && let Ok(ControlMessage::State { state, .. }) = ControlMessage::from_json(&t)
+                && state == SessionState::Listening
+            {
+                break;
+            }
+        }
+        assert!(muse_backend.call_active.load(AtomicOrdering::SeqCst));
+        assert!(!dot_backend.call_active.load(AtomicOrdering::SeqCst));
+
+        // Action button Toggle stops the active Muse call.
+        ws.send(Message::Text(
+            ControlMessage::Trigger {
+                action: TriggerAction::Toggle,
+                source: TriggerSource::Button,
+                keyword: None,
+            }
+            .to_json()
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+        assert!(!muse_backend.call_active.load(AtomicOrdering::SeqCst));
 
         let _ = ws.close(None).await;
         let _ = shutdown_tx.send(());

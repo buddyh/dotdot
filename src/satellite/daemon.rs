@@ -251,6 +251,7 @@ impl SatelliteDaemon {
                         let stop = ControlMessage::Trigger {
                             action: TriggerAction::Stop,
                             source: TriggerSource::Button,
+                            keyword: None,
                         };
                         let _ = ws_sink.send(Message::Text(stop.to_json()?.into())).await;
                     }
@@ -292,6 +293,7 @@ impl SatelliteDaemon {
                     let msg = ControlMessage::Trigger {
                         action: TriggerAction::Toggle,
                         source: TriggerSource::Button,
+                        keyword: None,
                     };
                     if let Err(err) = ws_sink.send(Message::Text(msg.to_json()?.into())).await {
                         break Err(err.into());
@@ -311,6 +313,7 @@ impl SatelliteDaemon {
                     let msg = ControlMessage::Trigger {
                         action: TriggerAction::Start,
                         source: TriggerSource::WakeWord,
+                        keyword: Some(keyword),
                     };
                     if let Err(err) = ws_sink.send(Message::Text(msg.to_json()?.into())).await {
                         break Err(err.into());
@@ -503,49 +506,98 @@ fn spawn_playback_task(
     pipewire_runtime_dir: String,
     sample_rate: u32,
     channels: u16,
-    frame_interval: Duration,
+    _frame_interval: Duration,
     mut rx: mpsc::Receiver<PlaybackCommand>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut speaker = SpeakerPlayback::new(pipewire_runtime_dir, sample_rate, channels);
         let mut jitter = AudioJitterBuffer::new(DEFAULT_PREFILL_FRAMES, DEFAULT_MAX_FRAMES);
-        let mut pacer = tokio::time::interval(frame_interval);
-        pacer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // After prefilling on stream start (or after an idle gap > 250ms), drain
+        // frames directly into pw-cat so PipeWire's own hardware clock paces
+        // playback smoothly without fighting a second 20ms software timer.
+        const PREFILL_TIMEOUT: Duration = Duration::from_millis(80);
+        const IDLE_REARM_GAP: Duration = Duration::from_millis(250);
+        let mut streaming = false;
+        let mut last_write = Instant::now();
 
         loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+            let cmd = if !streaming && !jitter.is_empty() {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_cmd = rx.recv() => {
+                        match maybe_cmd {
+                            Some(c) => Some(c),
+                            None => break,
+                        }
+                    }
+                    _ = tokio::time::sleep(PREFILL_TIMEOUT) => {
+                        // Release short bursts (e.g. tail of an utterance) without stalling.
+                        streaming = true;
+                        None
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    maybe_cmd = rx.recv() => {
+                        match maybe_cmd {
+                            Some(c) => Some(c),
+                            None => break,
+                        }
+                    }
+                }
+            };
+
+            if let Some(cmd) = cmd {
+                match cmd {
+                    PlaybackCommand::Pcm(pcm) => {
+                        if streaming && last_write.elapsed() >= IDLE_REARM_GAP {
+                            streaming = false;
+                            jitter.clear();
+                        }
+                        jitter.push(pcm);
+                        if jitter.is_primed() {
+                            streaming = true;
+                        }
+                    }
+                    PlaybackCommand::Stop => {
+                        streaming = false;
+                        jitter.clear();
+                        speaker.stop().await;
+                        continue;
+                    }
+                }
+            }
+
+            if streaming {
+                while let Some(pcm) = jitter.pop_immediate() {
+                    if !speaker.is_running()
+                        && let Err(err) = speaker.start().await
+                    {
+                        warn!(%err, "Failed to start speaker playback");
+                        streaming = false;
+                        jitter.clear();
                         break;
                     }
-                }
-                maybe_cmd = rx.recv() => {
-                    let Some(cmd) = maybe_cmd else { break };
-                    match cmd {
-                        PlaybackCommand::Pcm(pcm) => {
-                            jitter.push(pcm);
-                        }
-                        PlaybackCommand::Stop => {
-                            jitter.clear();
-                            speaker.stop().await;
-                        }
+                    if let Err(err) = speaker.write_pcm(&pcm).await {
+                        warn!(%err, "Speaker write failed; restarting playback");
+                        speaker.stop().await;
+                        streaming = false;
+                        jitter.clear();
+                        break;
                     }
-                }
-                _ = pacer.tick() => {
-                    if let Some(pcm) = jitter.pop() {
-                        if !speaker.is_running()
-                            && let Err(err) = speaker.start().await
-                        {
-                            warn!(%err, "Failed to start speaker playback");
-                            jitter.clear();
-                            continue;
-                        }
-                        if let Err(err) = speaker.write_pcm(&pcm).await {
-                            warn!(%err, "Speaker write failed; restarting playback");
-                            speaker.stop().await;
-                        }
-                    }
+                    last_write = Instant::now();
                 }
             }
         }

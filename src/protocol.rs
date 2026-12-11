@@ -155,6 +155,8 @@ pub enum ControlMessage {
     Trigger {
         action: TriggerAction,
         source: TriggerSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyword: Option<String>,
     },
     Mute {
         muted: bool,
@@ -224,10 +226,23 @@ mod tests {
         let msg = ControlMessage::Trigger {
             action: TriggerAction::Start,
             source: TriggerSource::WakeWord,
+            keyword: Some("hey_muse".to_string()),
         };
         let raw = msg.to_json().unwrap();
         assert!(raw.contains("\"type\":\"trigger\""));
+        assert!(raw.contains("\"keyword\":\"hey_muse\""));
         assert_eq!(ControlMessage::from_json(&raw).unwrap(), msg);
+
+        // Legacy Trigger without keyword field still deserializes cleanly.
+        let legacy = r#"{"type":"trigger","action":"toggle","source":"button"}"#;
+        assert_eq!(
+            ControlMessage::from_json(legacy).unwrap(),
+            ControlMessage::Trigger {
+                action: TriggerAction::Toggle,
+                source: TriggerSource::Button,
+                keyword: None,
+            }
+        );
     }
 
     #[test]
