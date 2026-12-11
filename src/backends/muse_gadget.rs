@@ -659,15 +659,6 @@ fn api_root(pairing: &MusePairing) -> String {
     }
 }
 
-fn noise_host(pairing: &MusePairing) -> String {
-    let h = pairing.noise_host.trim();
-    if h.is_empty() {
-        DEFAULT_NOISE_HOST.to_string()
-    } else {
-        h.to_string()
-    }
-}
-
 pub async fn fetch_vms_with_refresh(
     http: &reqwest::Client,
     state_dir: &Path,
@@ -846,16 +837,24 @@ async fn refresh_device_token(
 }
 
 fn save_pairing_atomic(state_dir: &Path, pairing: &MusePairing) -> Result<()> {
-    let tmp = state_dir.join("pairing.json.tmp");
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = state_dir.join(format!("pairing.{}.tmp", Uuid::new_v4()));
     let final_path = state_dir.join("pairing.json");
     let bytes = serde_json::to_vec_pretty(pairing)?;
-    std::fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    if let Err(err) = file
+        .write_all(&bytes)
+        .and_then(|_| std::fs::rename(&tmp, final_path))
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_file(tmp);
+        return Err(err.into());
     }
-    std::fs::rename(&tmp, &final_path)?;
     Ok(())
 }
 
@@ -992,7 +991,6 @@ impl MuseGadgetBackend {
 }
 
 async fn establish_noise_session(
-    noise_host: &str,
     vm_id: &str,
     vm_auth_token: &str,
     app_id: &str,
@@ -1000,7 +998,8 @@ async fn establish_noise_session(
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     NoiseSession,
 )> {
-    let mut url = Url::parse(&format!("wss://{noise_host}/v1/noise"))?;
+    // The SDK allows only this ingress to receive the VM bearer token.
+    let mut url = Url::parse(&format!("wss://{DEFAULT_NOISE_HOST}/v1/noise"))?;
     url.query_pairs_mut()
         .append_pair("vm_id", vm_id)
         .append_pair("app_id", app_id);
@@ -1140,7 +1139,6 @@ impl VoiceBackend for MuseGadgetBackend {
 
             let cfg = self.config.backends.muse_gadget_call.clone();
             let vm = select_vm(&vms, &cfg.vm_id, &pairing.preferred_vm_id)?.clone();
-            let host = noise_host(&pairing);
             let app_id = if cfg.app_id.trim().is_empty() {
                 "hatch-web".to_string()
             } else {
@@ -1150,12 +1148,12 @@ impl VoiceBackend for MuseGadgetBackend {
             info!(
                 vm_id = %vm.vm_id,
                 vm_name = %vm.vm_name,
-                noise_host = %host,
+                noise_host = DEFAULT_NOISE_HOST,
                 "Connecting to Muse Gadget realtime voice API over Noise XX"
             );
 
             let (mut ws, mut noise) =
-                establish_noise_session(&host, &vm.vm_id, &vm.vm_auth_token, &app_id)
+                establish_noise_session(&vm.vm_id, &vm.vm_auth_token, &app_id)
                     .await
                     .map_err(|e| BackendError::Unavailable(e.to_string()))?;
 
@@ -1638,8 +1636,12 @@ impl VoiceBackend for MuseGadgetBackend {
                 (inner.active.take(), inner.events.clone())
             };
             if let Some(mut call) = active {
-                let _ = call.cmd_tx.send(CallCommand::Stop(reason.clone())).await;
-                if tokio::time::timeout(Duration::from_secs(4), &mut call.task)
+                // A stalled socket can also leave the audio command queue full.
+                let shutdown = async {
+                    let _ = call.cmd_tx.send(CallCommand::Stop(reason.clone())).await;
+                    let _ = (&mut call.task).await;
+                };
+                if tokio::time::timeout(Duration::from_secs(4), shutdown)
                     .await
                     .is_err()
                 {
@@ -1647,12 +1649,10 @@ impl VoiceBackend for MuseGadgetBackend {
                     call.task.abort();
                     let _ = call.task.await;
                     if let Some(tx) = &events_tx {
-                        let _ = tx
-                            .send(BackendEvent::State {
-                                state: SessionState::Idle,
-                                reason: Some(reason),
-                            })
-                            .await;
+                        let _ = tx.try_send(BackendEvent::State {
+                            state: SessionState::Idle,
+                            reason: Some(reason),
+                        });
                     }
                 }
             }
@@ -1695,6 +1695,38 @@ impl VoiceBackend for MuseGadgetBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_aborts_stalled_call_even_with_a_full_audio_queue() {
+        let backend = MuseGadgetBackend::new(AppConfig::default(), None);
+        let (events, mut rx) = mpsc::channel(1);
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        cmd_tx
+            .try_send(CallCommand::UplinkPcm(vec![0; 640]))
+            .unwrap();
+        let task = tokio::spawn(async move {
+            // Simulate a blocked socket write while still owning the command receiver.
+            std::future::pending::<()>().await;
+            drop(cmd_rx);
+        });
+        let handle = task.abort_handle();
+        {
+            let mut inner = backend.inner.lock().await;
+            inner.events = Some(events);
+            inner.active = Some(ActiveCall { cmd_tx, task });
+        }
+        backend.call_active_flag.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(6), backend.stop_call("button".into()))
+            .await
+            .expect("stop must bound both enqueue and join")
+            .unwrap();
+        assert!(handle.is_finished());
+        assert!(!backend.call_active_flag.load(Ordering::Acquire));
+        assert!(backend.inner.lock().await.active.is_none());
+        assert!(matches!(rx.try_recv(), Ok(BackendEvent::State {
+            state: SessionState::Idle, reason: Some(reason)
+        }) if reason == "button"));
+    }
 
     #[test]
     fn snow_noise_xx_handshake_and_envelope_roundtrip() {

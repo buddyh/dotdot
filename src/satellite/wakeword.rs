@@ -519,6 +519,49 @@ impl BpeVocab {
     }
 }
 
+/// Setup and the satellite must agree on the label for each spoken phrase.
+pub(crate) struct WakePhrase<'a> {
+    words: Vec<&'a str>,
+    modifiers: Vec<&'a str>,
+    pub explicit_label: Option<&'a str>,
+}
+
+impl<'a> WakePhrase<'a> {
+    pub fn parse(entry: &'a str) -> Option<Self> {
+        let mut words = Vec::new();
+        let mut modifiers = Vec::new();
+        let mut explicit_label = None;
+        for part in entry.split_whitespace() {
+            if let Some(label) = part.strip_prefix('@') {
+                explicit_label = Some(label);
+                modifiers.push(part);
+            } else if part.starts_with([':', '#']) {
+                modifiers.push(part);
+            } else {
+                let word = part.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+                if !word.is_empty() {
+                    words.push(word);
+                }
+            }
+        }
+        if words.is_empty() {
+            return None;
+        }
+        Some(Self {
+            words,
+            modifiers,
+            explicit_label,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        match self.explicit_label {
+            Some(label) => label.to_owned(),
+            None => self.words.join("_").to_ascii_lowercase(),
+        }
+    }
+}
+
 /// Convert either natural English phrases (`"hey dot, okay dot"`) or verbatim
 /// pre-tokenized lines containing `'▁'` into sherpa-onnx `keywords_buf` format.
 ///
@@ -570,48 +613,20 @@ pub fn tokenize_keywords_phrase(phrase: &str, vocab: &BpeVocab) -> Result<String
             continue;
         }
 
-        let mut words = Vec::new();
-        let mut modifiers = Vec::new();
-        let mut has_label = false;
-
-        for part in entry.split_whitespace() {
-            if part.starts_with('@') {
-                has_label = true;
-                modifiers.push(part.to_string());
-            } else if part.starts_with(':') || part.starts_with('#') {
-                modifiers.push(part.to_string());
-            } else {
-                let clean: String = part
-                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
-                    .to_string();
-                if !clean.is_empty() {
-                    words.push(clean);
-                }
-            }
-        }
-
-        if words.is_empty() {
+        let Some(keyword) = WakePhrase::parse(entry) else {
             continue;
-        }
-
+        };
         let mut pieces = Vec::new();
-        for word in &words {
-            let word_tokens = vocab.tokenize_word(word)?;
-            pieces.extend(word_tokens);
+        for word in &keyword.words {
+            pieces.extend(vocab.tokenize_word(word)?);
         }
-
         let mut line = pieces.join(" ");
-        for m in modifiers {
+        for modifier in &keyword.modifiers {
             line.push(' ');
-            line.push_str(&m);
+            line.push_str(modifier);
         }
-        if !has_label {
-            let label = words
-                .iter()
-                .map(|w| w.to_ascii_lowercase())
-                .collect::<Vec<_>>()
-                .join("_");
-            line.push_str(&format!(" @{label}"));
+        if keyword.explicit_label.is_none() {
+            line.push_str(&format!(" @{}", keyword.label()));
         }
         formatted_lines.push(line);
     }

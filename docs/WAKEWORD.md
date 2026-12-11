@@ -166,7 +166,7 @@ wake_word_model = "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3
 wake_word_phrase = "hey dot"
 wake_word_threshold = 0.25
 wake_word_score = 1.5
-wake_word_threads = 2
+wake_word_threads = 1
 ```
 
 ### Custom Phrases & Explicit SentencePiece `▁` Tokens
@@ -181,6 +181,7 @@ The GigaSpeech 3.3M model uses a BPE / SentencePiece vocabulary (`tokens.txt`, u
     grep -E '^(▁HEY|▁DOT|▁AL|EX|A) ' /var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/tokens.txt
     ```
   - You can pass explicit `▁` tokens directly in `wake_word_phrase` (e.g., `wake_word_phrase = "▁HEY ▁DOT"` or `wake_word_phrase = "▁HEY ▁CL AU DE"`), and `dotdot` preserves them verbatim.
+  - For multiple assistants, use one tokenized phrase per line with an explicit `@label` matching a key in `[bridge.routes]`. Use the same format for all phrases. Several pronunciations can share a label when they route to the same assistant.
 
 > **Tip:** Multi-syllable phrases (2–3 syllables like `"hey dot"` or `"okay dot"`) have far fewer false triggers than a single short word.
 
@@ -192,7 +193,7 @@ The GigaSpeech 3.3M model uses a BPE / SentencePiece vocabulary (`tokens.txt`, u
 | :--- | :--- | :--- | :--- |
 | `wake_word_threshold` | `0.25` | `(0.0, 1.0]` | Minimum acoustic probability to trigger. **Raise** (e.g. `0.35`–`0.45`) to reduce false wakes; **lower** (e.g. `0.15`–`0.20`) if it misses quiet speech across the room. |
 | `wake_word_score` | `1.5` | `(0.0, 20.0]` | Boosting score added to keyword token paths during beam search. **Raise** (e.g. `2.0`–`2.5`) for short/rare words that fail to fire; **lower** (e.g. `1.0`–`1.2`) if similar-sounding words trigger falsely. |
-| `wake_word_threads` | `2` | `1..=8` | ONNX Runtime intra-op thread count. `2` is ideal on the Echo Dot 2's quad-core Cortex-A53 when OpenRC pins `dotdot-satellite` to CPUs `1-3` (leaving CPU `0` free for Wi-Fi/kernel IRQs). |
+| `wake_word_threads` | `1` | `1..=8` | ONNX Runtime intra-op thread count. A single thread reduces idle CPU use and leaves more time for audio playback on the Echo Dot 2. |
 
 ---
 
@@ -226,7 +227,7 @@ If everything reports OK, say **"Hey Dot"** — the LED ring should spin blue an
   - Confirm `dotdot` itself was built dynamically against musl (`file /var/lib/dotdot/dotdot` must show `interpreter /lib/ld-musl-aarch64.so.1`, **not** `statically linked`). See [CONTRIBUTING.md](../CONTRIBUTING.md).
   - Confirm `apk add onnxruntime` is installed and `libsherpa-onnx-c-api.so` is in `/var/lib/dotdot/lib/` or `/usr/local/lib/`.
 - **High CPU or Wi-Fi audio stutter:**
-  - Verify the OpenRC service is running under `taskset -c 1-3` (`deploy/openrc/dotdot-satellite.initd`) and keep `wake_word_threads = 2`.
+  - Verify the OpenRC service is running under `taskset -c 1-3` (`deploy/openrc/dotdot-satellite.initd`) and use `wake_word_threads = 1`.
 - **No triggers when speaking `"Hey Dot"`:**
   - Check that hardware mute is off (`/run/biscuit-audio/muted` should not be muted; ring should not be red).
   - Temporarily lower `wake_word_threshold` to `0.15` or raise `wake_word_score` to `2.0`, restart `dotdot-satellite`, and inspect `/tmp/dotdot-satellite.log`.

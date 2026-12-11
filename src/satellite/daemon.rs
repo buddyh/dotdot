@@ -81,13 +81,12 @@ impl SatelliteDaemon {
             None
         };
 
-        // Dedicated non-blocking speaker playback task with real 20 ms jitter-buffer pacing.
+        // PipeWire paces speaker playback after the initial jitter buffer fills.
         let (playback_tx, playback_rx) = mpsc::channel::<PlaybackCommand>(32);
         let playback_task = spawn_playback_task(
             sat.pipewire_runtime_dir.clone(),
             self.config.pipewire.sample_rate,
             self.config.pipewire.channels,
-            Duration::from_millis(self.config.pipewire.frame_ms as u64),
             playback_rx,
             shutdown.clone(),
         );
@@ -506,7 +505,6 @@ fn spawn_playback_task(
     pipewire_runtime_dir: String,
     sample_rate: u32,
     channels: u16,
-    _frame_interval: Duration,
     mut rx: mpsc::Receiver<PlaybackCommand>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {

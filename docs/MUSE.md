@@ -3,7 +3,7 @@
 `dotdot` talks directly to Meta's official **Muse Gadget API** in pure Rust (`Noise_XX_25519_AESGCM_SHA256` over WebSocket + `/voice/realtime`) — **no Chrome/Chromium, no PipeWire virtual audio routing, and no Python daemon running at runtime**.
 
 > **Do I need to build or host a Muse VM?**
-> **No.** Meta automatically provisions a cloud Muse instance (which their API calls a "VM") for every Muse account. Leave `vm_id = ""` in `config.local.toml` and `dotdot` will automatically select your account's default Muse instance.
+> **No.** Leave `vm_id = ""` in `config.local.toml` and `dotdot` will discover the Muse instances available to your account.
 
 You only use Meta's `musegadget` CLI **once** (for ~30 seconds over Bluetooth LE) to pair your Linux bridge host with the Muse mobile app and save `identity.json` + `pairing.json`. After that, `dotdot` handles token refresh, Noise encryption, and live full-duplex voice calls natively.
 
@@ -31,45 +31,53 @@ Meta's official Linux SDK requires two BlueZ settings on Linux hosts before pair
 1. **`ExchangeMTU = 256`** in `/etc/bluetooth/main.conf` — Android's Muse app fails GATT writes if BlueZ negotiates MTU > 512.
 2. **`--noplugin=battery`** on `bluetoothd` — BlueZ's battery plugin queries the connecting phone's battery level, which causes iPhones to request Bluetooth bonding. Because Muse gadgets never bond, iOS drops the connection right after you tap *Confirm* unless the battery plugin is disabled.
 
-Apply both and restart `bluetooth`:
+On a systemd host, check the existing daemon command first. Restarting Bluetooth briefly disconnects paired peripherals.
 
 ```sh
-sudo sed -i 's/^#\?ExchangeMTU.*/ExchangeMTU = 256/' /etc/bluetooth/main.conf
-sudo mkdir -p /etc/systemd/system/bluetooth.service.d
-printf '[Service]\nExecStart=\nExecStart=/usr/lib/bluetooth/bluetoothd --noplugin=battery\n' \
-  | sudo tee /etc/systemd/system/bluetooth.service.d/zz-musegadget.conf >/dev/null
-sudo systemctl daemon-reload
-sudo systemctl restart bluetooth
+systemctl cat bluetooth.service
+sudoedit /etc/bluetooth/main.conf
 ```
 
-*(On Debian/Ubuntu, `bluetoothd` lives at `/usr/libexec/bluetooth/bluetoothd` instead of `/usr/lib/bluetooth/bluetoothd` — check `systemctl cat bluetooth.service | grep ExecStart` if unsure.)*
+Set `ExchangeMTU = 256` under `[GATT]`, adding the section or key if missing. Run `sudo systemctl edit bluetooth.service` and use the following drop-in. Copy your system's actual `ExecStart` path and existing arguments onto the last line and append `--noplugin=battery`. If you already have a disabled plugin list, add `battery` to it.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/lib/bluetooth/bluetoothd --noplugin=battery
+```
+
+Save the override, run `sudo systemctl restart bluetooth`, and check `systemctl is-active bluetooth` for `active`.
 
 ---
 
 ## Step 3: One-Time Bluetooth LE Pairing
 
-Install Meta's `musegadget` CLI in a temporary venv (no root daemon required) and pair into `~/.config/dotdot/musegadget`:
+Use Bash and Git for these commands. Install Meta's `musegadget` CLI in a temporary venv and pair into `~/.config/dotdot/musegadget`.
 
-```sh
+```bash
 # Install system Python D-Bus / GLib bindings if not already installed:
 #   Arch:          sudo pacman -S python-dbus python-gobject python-cryptography
-#   Debian/Ubuntu: sudo apt install python3-dbus python3-gi python3-cryptography
+#   Debian/Ubuntu: sudo apt install python3-venv python3-dbus python3-gi python3-cryptography
 
 mkdir -p ~/.config/dotdot/musegadget
 chmod 700 ~/.config/dotdot/musegadget
 
-# Save your SDK token (mode 0600; used automatically on token refresh)
-printf '%s\n' 'mgst_YOUR_TOKEN_HERE' > ~/.config/dotdot/musegadget/sdk_token
+# Enter the SDK token at the Bash prompt so it stays out of shell history.
+read -rsp 'Muse SDK token: ' muse_token
+printf '\n'
+printf '%s\n' "$muse_token" > ~/.config/dotdot/musegadget/sdk_token
+unset muse_token
 chmod 600 ~/.config/dotdot/musegadget/sdk_token
 
 # Create a throwaway venv with system-site-packages (for dbus/gi)
-python3 -m venv --system-site-packages /tmp/musegadget-venv
-/tmp/musegadget-venv/bin/pip install --quiet \
+pair_dir="$(mktemp -d)"
+python3 -m venv --system-site-packages "$pair_dir"
+"$pair_dir/bin/pip" install --quiet \
   "git+https://github.com/facebookincubator/muse-gadget-sdk@main#subdirectory=linux"
 
 # Open a 10-minute BLE pairing window
 MUSEGADGET_STATE_DIR="$HOME/.config/dotdot/musegadget" \
-  /tmp/musegadget-venv/bin/musegadget pair --timeout 600
+  "$pair_dir/bin/musegadget" pair --timeout 600
 ```
 
 You will see:
@@ -84,7 +92,7 @@ In the **Muse mobile app**:
 2. Confirm the community device prompt.
 3. Pick your current network shown in the list (no Wi-Fi password is needed — your Linux host is already online).
 
-When the terminal prints **`Paired.`**, you are done with Python and Bluetooth! You can safely delete `/tmp/musegadget-venv`. Verify the saved files:
+When the terminal prints **`Paired.`**, you can remove the temporary environment in `$pair_dir`. Verify the saved files:
 
 ```sh
 ls -la ~/.config/dotdot/musegadget
@@ -144,6 +152,8 @@ wake_word_phrase = "hey dot, hey muse"
 ```
 
 ### Verify, Restart & Deploy
+
+Run the following commands from the directory containing `config.local.toml` and `.env`. If you enabled wake words, complete the [sherpa-onnx setup](WAKEWORD.md) first. For a new installation with ChatGPT Dot enabled, run `dotdot login` once before starting the bridge.
 
 ```sh
 dotdot doctor

@@ -83,10 +83,10 @@ Download the latest prebuilt release binary (`~/.local/bin/dotdot`):
 curl -fsSL https://github.com/buddyh/dotdot/releases/latest/download/install.sh | sh
 ```
 
-Or install from crates.io with Cargo (requires Rust 1.88+):
+To build this release with Cargo (Rust 1.88+), install the tagged source:
 
 ```sh
-cargo install dotdot-bridge
+cargo install --locked --git https://github.com/buddyh/dotdot --tag v0.2.0 dotdot-bridge
 ```
 
 ### 2. Initialize configuration & pick your assistants
@@ -105,6 +105,8 @@ dotdot init --non-interactive --assistants dot,muse \
   --wake-word dot="hey dot" \
   --wake-word muse="hey muse"
 ```
+
+The first assistant handles the Action button. For several phrases on one assistant, use `--wake-word dot="hey dot, okay dot"`. Rerunning `dotdot init --non-interactive` keeps your saved phrases and routes. To change just one assistant, pass its `--wake-word` option again. Multiple assistants enable on-device wake words, which require the [sherpa-onnx library and model](docs/WAKEWORD.md) before deployment.
 
 ### 3. Connect your chosen backend(s)
 
@@ -129,7 +131,7 @@ dotdot deploy --dry-run
 dotdot deploy
 ```
 
-`dotdot deploy` downloads the matching `aarch64-unknown-linux-musl` binary (verified via `SHA256SUMS.txt`), copies your satellite config, `.env`, optional `sherpa-onnx` wake-word artifacts, and the OpenRC service ([`deploy/openrc/dotdot-satellite.initd`](deploy/openrc/dotdot-satellite.initd)) pinned to CPUs `1-3` via `taskset`, then enables and starts `dotdot-satellite`.
+`dotdot deploy` uses `deploy.satellite_binary_path` if set, then looks for a local `target/aarch64-unknown-linux-musl/release/dotdot` build. Otherwise it downloads the latest GitHub release and checks its digest when `SHA256SUMS.txt` and `sha256sum` are available. It sends the satellite settings and bridge token, installs the optional wake-word files and [OpenRC service](deploy/openrc/dotdot-satellite.initd), and starts `dotdot-satellite`.
 
 > **Why `/var/lib/dotdot` instead of `/opt`?** On Nura / postmarketOS for the Echo Dot 2, `/opt` is a tiny ~14 MB persist partition. Keep `deploy.remote_dir` (and any wake-word models) under `/var/lib/dotdot` on the root filesystem.
 
@@ -164,7 +166,8 @@ curl -fsSL https://github.com/buddyh/dotdot/releases/latest/download/install.sh 
 # 2. Restart the host bridge service (if using systemd --user)
 systemctl --user restart dotdot-bridge
 
-# 3. Push the matching aarch64 binary & config to your Echo Dot
+# 3. From the directory containing config.local.toml, check the binary source and deploy
+dotdot deploy --dry-run
 dotdot deploy
 ```
 

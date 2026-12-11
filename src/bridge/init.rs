@@ -11,7 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 
-use crate::config::{AppConfig, BackendKind, extract_wake_word_route_keys, parse_dotenv_file};
+use crate::config::{AppConfig, BackendKind, normalize_route_key, parse_dotenv_file};
+use crate::satellite::wakeword::{SENTENCEPIECE_UNDERLINE, WakePhrase};
 
 /// Auto-detect the primary outbound LAN IPv4 address using the standard UDP socket trick.
 pub fn detect_lan_ipv4() -> Option<String> {
@@ -267,18 +268,79 @@ pub fn parse_wake_word_overrides(entries: &[String]) -> Result<HashMap<BackendKi
 }
 
 fn existing_wake_word_for_backend(cfg: &AppConfig, kind: BackendKind) -> String {
-    for (route_key, routed_kind) in &cfg.bridge.routes {
-        if *routed_kind == kind {
-            return route_key.replace('_', " ");
+    // A route label can represent several spoken phrases, including phonetic aliases.
+    let phrases = cfg
+        .satellite
+        .wake_word_phrase
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let label = WakePhrase::parse(entry).map(|keyword| keyword.label());
+            cfg.bridge.resolve_backend_for_keyword(label.as_deref()) == kind
+        })
+        .collect::<Vec<_>>();
+    if phrases.is_empty() {
+        return kind.default_wake_word().to_string();
+    }
+    join_wake_words(&phrases)
+}
+
+fn join_wake_words(phrases: &[&str]) -> String {
+    // sherpa consumes verbatim SentencePiece input one keyword per line.
+    if phrases.iter().any(|p| p.contains(SENTENCEPIECE_UNDERLINE)) {
+        phrases.join("\n")
+    } else {
+        phrases.join(", ")
+    }
+}
+
+fn configure_wake_words(
+    cfg: &mut AppConfig,
+    enabled: bool,
+    wake_words: &[(BackendKind, String)],
+) -> Result<()> {
+    let mut routes = HashMap::new();
+    let mut phrases = Vec::new();
+    let tokenized = wake_words
+        .iter()
+        .any(|(_, p)| p.contains(SENTENCEPIECE_UNDERLINE));
+    for (kind, phrase) in wake_words {
+        if phrase.trim_matches([',', ' ', '\n', '\t']).is_empty() {
+            bail!("missing wake phrase for {}", kind.display_name());
+        }
+        for entry in phrase
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(keyword) = WakePhrase::parse(entry) else {
+                bail!("missing wake phrase for {}", kind.display_name());
+            };
+            if tokenized && !entry.contains(SENTENCEPIECE_UNDERLINE) {
+                bail!("use either plain phrases or SentencePiece tokens for all wake words");
+            }
+            if tokenized && wake_words.len() > 1 && keyword.explicit_label.is_none() {
+                bail!(
+                    "add an explicit @label to each tokenized wake word for multi-assistant routing"
+                );
+            }
+            let key = normalize_route_key(&keyword.label());
+            if key.is_empty() {
+                bail!("empty wake label for {}", kind.display_name());
+            }
+            if let Some(previous) = routes.insert(key.clone(), *kind)
+                && previous != *kind
+            {
+                bail!("wake label `{key}` is assigned to both {previous} and {kind}");
+            }
+            phrases.push(entry);
         }
     }
-    if cfg.bridge.routes.is_empty()
-        && cfg.bridge.backend == kind
-        && !cfg.satellite.wake_word_phrase.trim().is_empty()
-    {
-        return cfg.satellite.wake_word_phrase.trim().to_string();
-    }
-    kind.default_wake_word().to_string()
+    cfg.bridge.routes = routes;
+    cfg.satellite.enable_wake_word = enabled;
+    cfg.satellite.wake_word_phrase = join_wake_words(&phrases);
+    Ok(())
 }
 
 /// Guided `dotdot init` setup with default options.
@@ -301,7 +363,8 @@ pub fn run_init_with_options(
     dotenv_path: &Path,
     options: InitOptions,
 ) -> Result<()> {
-    let mut cfg = if config_path.is_file() {
+    let existing = config_path.is_file();
+    let mut cfg = if existing {
         AppConfig::load(config_path).with_context(|| {
             format!(
                 "existing config {} is invalid; fix or back it up before running `dotdot init`",
@@ -414,26 +477,31 @@ pub fn run_init_with_options(
             (ip, port, assistants, ssh, wake, wake_pairs)
         };
 
+    if let Some(kind) = cli_wake_overrides
+        .keys()
+        .find(|kind| !selected_assistants.contains(kind))
+    {
+        bail!(
+            "--wake-word specifies unselected assistant `{}`",
+            kind.short_name()
+        );
+    }
+    if !existing || !options.non_interactive {
+        cfg.satellite.bridge_url = format!("ws://{lan_ip}:{port}/ws");
+        cfg.deploy.ssh_host = ssh_host;
+    }
     cfg.bridge.port = port;
     cfg.bridge.backend = selected_assistants[0];
-    cfg.bridge.routes.clear();
-    if selected_assistants.len() > 1 || !cli_wake_overrides.is_empty() || enable_wake_word {
-        for (kind, phrase) in &assistant_wake_words {
-            for key in extract_wake_word_route_keys(phrase) {
-                cfg.bridge.routes.insert(key, *kind);
-            }
+    let preserve_wake_settings = existing
+        && options.non_interactive
+        && options.assistants.is_none()
+        && cli_wake_overrides.is_empty();
+    if !preserve_wake_settings {
+        configure_wake_words(&mut cfg, enable_wake_word, &assistant_wake_words)?;
+        if !enable_wake_word && selected_assistants.len() == 1 && cli_wake_overrides.is_empty() {
+            cfg.bridge.routes.clear();
         }
     }
-
-    cfg.satellite.bridge_url = format!("ws://{lan_ip}:{port}/ws");
-    cfg.satellite.enable_wake_word = enable_wake_word;
-    cfg.satellite.wake_word_phrase = assistant_wake_words
-        .iter()
-        .map(|(_, phrase)| phrase.trim())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-    cfg.deploy.ssh_host = ssh_host;
     cfg.validate()?;
 
     let generated = ensure_dotenv_token(dotenv_path, &cfg.bridge.auth_token_env)?;
@@ -581,6 +649,91 @@ mod tests {
             loaded.bridge.resolve_backend_for_keyword(None),
             BackendKind::ChatgptDotCall
         );
+    }
+
+    #[test]
+    fn rerunning_init_preserves_aliases_labels_and_tuning() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.local.toml");
+        let env = dir.path().join(".env");
+        let dot = "hey dot, okay dot :2 #0.2 @desk";
+        let muse = "hey muse!, hello music @music-room, hello muse @music-room";
+        run_init_with_options(
+            &path,
+            &env,
+            InitOptions {
+                non_interactive: true,
+                assistants: Some("dot,muse".into()),
+                wake_words: vec![format!("dot={dot}"), format!("muse={muse}")],
+            },
+        )
+        .unwrap();
+        run_init(&path, &env, true).unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(cfg.satellite.wake_word_phrase, format!("{dot}, {muse}"));
+        assert_eq!(cfg.bridge.routes.len(), 4);
+        assert_eq!(cfg.bridge.routes["desk"], BackendKind::ChatgptDotCall);
+        assert_eq!(cfg.bridge.routes["hey_muse"], BackendKind::MuseGadgetCall);
+        assert_eq!(cfg.bridge.routes["music_room"], BackendKind::MuseGadgetCall);
+
+        run_init_with_options(
+            &path,
+            &env,
+            InitOptions {
+                non_interactive: true,
+                wake_words: vec!["dot=hello computer".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updated = AppConfig::load(&path).unwrap();
+        assert_eq!(
+            updated.satellite.wake_word_phrase,
+            format!("hello computer, {muse}")
+        );
+        assert!(!updated.bridge.routes.contains_key("desk"));
+    }
+
+    #[test]
+    fn rejects_conflicting_labels_before_overwriting_config() {
+        let mut cfg = AppConfig::default();
+        let result = configure_wake_words(
+            &mut cfg,
+            true,
+            &[
+                (BackendKind::ChatgptDotCall, "hey dot".into()),
+                (BackendKind::MuseGadgetCall, "okay muse @Hey-Dot".into()),
+            ],
+        );
+        assert!(result.is_err());
+        assert!(cfg.bridge.routes.is_empty());
+    }
+
+    #[test]
+    fn init_keeps_tokenized_keywords_on_separate_lines() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.local.toml");
+        let env = dir.path().join(".env");
+        run_init_with_options(
+            &path,
+            &env,
+            InitOptions {
+                non_interactive: true,
+                assistants: Some("dot,muse".into()),
+                wake_words: vec![
+                    "dot=▁HE Y ▁DO T @desk".into(),
+                    "muse=▁HE Y ▁MU SE @music".into(),
+                ],
+            },
+        )
+        .unwrap();
+        run_init(&path, &env, true).unwrap();
+        let cfg = AppConfig::load(&path).unwrap();
+        assert_eq!(
+            cfg.satellite.wake_word_phrase,
+            "▁HE Y ▁DO T @desk\n▁HE Y ▁MU SE @music"
+        );
+        assert_eq!(cfg.bridge.routes["music"], BackendKind::MuseGadgetCall);
     }
 
     #[test]

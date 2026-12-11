@@ -11,6 +11,9 @@ All notable changes to `dotdot` (`dotdot-bridge`) are documented here.
 - **Upgrade-aware `install.sh` & upgrade docs**: Re-running `install.sh` now detects upgrades (`old -> new`), preserves all existing config/secrets/profiles, and prints the exact host + Echo Dot upgrade steps.
 
 ### Fixed
+- Muse hang-up now has a four-second deadline even if the microphone queue fills during a stalled connection.
+- Rerunning setup preserves wake-word aliases, explicit labels and tuning. Setup rejects conflicting labels across assistants.
+- The bridge detects when ChatGPT Dot ends a call and returns the satellite to idle.
 - **Echo Dot audio choppiness & high idle CPU**:
   - Default `satellite.wake_word_threads` changed from `2` to `1` to prevent ONNX Runtime's intra-op spin-waiting thread pool from saturating Echo Dot Cortex-A53 cores (idle CPU usage reduced by ~65%).
   - Removed the competing 20 ms software interval timer in `spawn_playback_task` so downlink PCM drains directly into `pw-cat`'s hardware clock after initial prebuffer (eliminating 60 ms stutter-re-prefill gaps).
