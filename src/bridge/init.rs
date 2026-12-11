@@ -11,7 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 
-use crate::config::{AppConfig, BackendKind, normalize_route_key, parse_dotenv_file};
+use crate::config::{AppConfig, BackendKind, extract_wake_word_route_keys, parse_dotenv_file};
 
 /// Auto-detect the primary outbound LAN IPv4 address using the standard UDP socket trick.
 pub fn detect_lan_ipv4() -> Option<String> {
@@ -419,8 +419,7 @@ pub fn run_init_with_options(
     cfg.bridge.routes.clear();
     if selected_assistants.len() > 1 || !cli_wake_overrides.is_empty() || enable_wake_word {
         for (kind, phrase) in &assistant_wake_words {
-            let key = normalize_route_key(phrase);
-            if !key.is_empty() {
+            for key in extract_wake_word_route_keys(phrase) {
                 cfg.bridge.routes.insert(key, *kind);
             }
         }

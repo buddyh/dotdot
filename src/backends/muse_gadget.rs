@@ -1633,13 +1633,28 @@ impl VoiceBackend for MuseGadgetBackend {
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>> {
         Box::pin(async move {
             self.call_active_flag.store(false, Ordering::Release);
-            let active = {
+            let (active, events_tx) = {
                 let mut inner = self.inner.lock().await;
-                inner.active.take()
+                (inner.active.take(), inner.events.clone())
             };
-            if let Some(call) = active {
-                let _ = call.cmd_tx.send(CallCommand::Stop(reason)).await;
-                let _ = tokio::time::timeout(Duration::from_secs(4), call.task).await;
+            if let Some(mut call) = active {
+                let _ = call.cmd_tx.send(CallCommand::Stop(reason.clone())).await;
+                if tokio::time::timeout(Duration::from_secs(4), &mut call.task)
+                    .await
+                    .is_err()
+                {
+                    warn!(%reason, "Muse call task did not finish within 4s; aborting");
+                    call.task.abort();
+                    let _ = call.task.await;
+                    if let Some(tx) = &events_tx {
+                        let _ = tx
+                            .send(BackendEvent::State {
+                                state: SessionState::Idle,
+                                reason: Some(reason),
+                            })
+                            .await;
+                    }
+                }
             }
             Ok(())
         })

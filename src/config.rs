@@ -111,6 +111,43 @@ pub fn normalize_route_key(raw: &str) -> String {
         .replace('-', "_")
 }
 
+/// Derive route keys matching the exact labels emitted by `tokenize_keywords_phrase`:
+/// splits comma/newline entries, honors explicit `@label` modifiers, ignores `:score`/`#threshold`
+/// modifiers, and strips leading/trailing non-alphanumeric punctuation from words.
+pub fn extract_wake_word_route_keys(phrase: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for raw_entry in phrase.split([',', '\n']) {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut explicit_label: Option<String> = None;
+        let mut words = Vec::new();
+        for part in entry.split_whitespace() {
+            if let Some(lbl) = part.strip_prefix('@') {
+                let norm = normalize_route_key(lbl);
+                if !norm.is_empty() {
+                    explicit_label = Some(norm);
+                }
+            } else if part.starts_with(':') || part.starts_with('#') {
+                continue;
+            } else {
+                let clean = part
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                    .to_string();
+                if !clean.is_empty() {
+                    words.push(clean);
+                }
+            }
+        }
+        let key = explicit_label.unwrap_or_else(|| normalize_route_key(&words.join(" ")));
+        if !key.is_empty() {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BridgeConfig {
