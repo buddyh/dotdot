@@ -897,8 +897,10 @@ pub fn resample_pcm16_linear(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8
         return pcm.to_vec();
     }
     let in_samples: Vec<i16> = pcm
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c))
         .collect();
     if in_samples.is_empty() {
         return Vec::new();

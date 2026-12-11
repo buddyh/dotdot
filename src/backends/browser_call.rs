@@ -43,6 +43,7 @@ struct Inner {
     browser: Option<CdpBrowser>,
     events: Option<mpsc::Sender<BackendEvent>>,
     downlink_task: Option<JoinHandle<()>>,
+    monitor_task: Option<JoinHandle<()>>,
     call_active: bool,
     muted: bool,
 }
@@ -66,6 +67,7 @@ impl BrowserCallBackend {
                 browser: None,
                 events: None,
                 downlink_task: None,
+                monitor_task: None,
                 call_active: false,
                 muted: false,
             })),
@@ -333,6 +335,78 @@ impl VoiceBackend for BrowserCallBackend {
                     })
                     .await;
             }
+
+            // Watch active_call DOM selectors so remote hang-ups (e.g. "you can hang up")
+            // immediately stop streams and turn off the Echo Dot LED ring.
+            if let Some(prev) = inner.monitor_task.take() {
+                prev.abort();
+            }
+            let monitor_inner = Arc::clone(&self.inner);
+            let monitor_pw = Arc::clone(&self.pipewire);
+            let monitor_flag = Arc::clone(&self.call_active_flag);
+            let active_sels = self.spec.selectors.active_call.clone();
+            let backend_name = self.spec.backend_name;
+            let display_name = self.spec.display_name;
+            inner.monitor_task = Some(tokio::spawn(async move {
+                // Brief grace period while the call UI settles.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut missing_streak = 0u8;
+                loop {
+                    ticker.tick().await;
+                    if !monitor_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let mut inner = monitor_inner.lock().await;
+                    if !inner.call_active {
+                        break;
+                    }
+                    let still_active = if let Some(browser) = inner.browser.as_mut()
+                        && browser.is_alive()
+                    {
+                        match browser.find_visible_selector(&active_sels).await {
+                            Ok(Some(_)) => true,
+                            Ok(None) => false,
+                            Err(_) => true, // transient CDP hiccup; wait for next tick
+                        }
+                    } else {
+                        false
+                    };
+                    if still_active {
+                        missing_streak = 0;
+                        continue;
+                    }
+                    missing_streak = missing_streak.saturating_add(1);
+                    if missing_streak < 2 {
+                        continue;
+                    }
+                    info!(
+                        backend = backend_name,
+                        "{display_name} call ended remotely; transitioning to idle"
+                    );
+                    monitor_flag.store(false, std::sync::atomic::Ordering::Release);
+                    inner.call_active = false;
+                    if let Some(h) = inner.downlink_task.take() {
+                        h.abort();
+                    }
+                    let events_tx = inner.events.clone();
+                    drop(inner);
+                    {
+                        let mut pw = monitor_pw.lock().await;
+                        pw.stop_streams().await;
+                    }
+                    if let Some(tx) = &events_tx {
+                        let _ = tx
+                            .send(BackendEvent::State {
+                                state: SessionState::Idle,
+                                reason: Some("remote_hangup".to_string()),
+                            })
+                            .await;
+                    }
+                    break;
+                }
+            }));
             Ok(())
         })
     }
@@ -342,6 +416,9 @@ impl VoiceBackend for BrowserCallBackend {
             self.call_active_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut inner = self.inner.lock().await;
+            if let Some(handle) = inner.monitor_task.take() {
+                handle.abort();
+            }
             if let Some(handle) = inner.downlink_task.take() {
                 handle.abort();
             }
@@ -450,6 +527,9 @@ impl VoiceBackend for BrowserCallBackend {
             self.call_active_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut inner = self.inner.lock().await;
+            if let Some(handle) = inner.monitor_task.take() {
+                handle.abort();
+            }
             if let Some(handle) = inner.downlink_task.take() {
                 handle.abort();
             }
