@@ -263,6 +263,10 @@ impl Bridge {
         &self.token
     }
 
+    pub(crate) fn mcp_enabled(&self) -> bool {
+        self.config.bridge.enable_mcp
+    }
+
     fn audio_format(&self) -> AudioFormat {
         AudioFormat {
             encoding: "pcm_s16le".to_string(),

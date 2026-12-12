@@ -131,6 +131,7 @@ pub struct BridgeConfig {
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
     pub proactive_reply_timeout_sec: u64,
+    pub enable_mcp: bool,
 }
 
 impl Default for BridgeConfig {
@@ -144,6 +145,7 @@ impl Default for BridgeConfig {
             idle_timeout_sec: 90,
             max_call_duration_sec: 1800,
             proactive_reply_timeout_sec: 15,
+            enable_mcp: false,
         }
     }
 }
