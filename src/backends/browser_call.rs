@@ -77,6 +77,32 @@ impl BrowserCallBackend {
         }
     }
 
+    pub(super) async fn submit_prompt(&self, text: &str) -> Result<(), BackendError> {
+        let sels = &self.spec.selectors;
+        let mut inner = self.inner.lock().await;
+        let browser = inner
+            .browser
+            .as_mut()
+            .ok_or_else(|| BackendError::Runtime("browser is not running".into()))?;
+        let runtime = |e: crate::cdp::CdpError| BackendError::Runtime(e.to_string());
+        browser
+            .wait_and_click_first(&sels.chat_input, Duration::from_secs(5))
+            .await
+            .map_err(runtime)?
+            .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
+        browser.insert_text(text).await.map_err(runtime)?;
+        browser
+            .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
+            .await
+            .map_err(runtime)?
+            .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT send button".into()))?;
+        info!(
+            chars = text.len(),
+            "Submitted proactive prompt to ChatGPT Dot"
+        );
+        Ok(())
+    }
+
     async fn ensure_browser_ready(
         spec: &BrowserCallSpec,
         inner: &mut Inner,
@@ -345,6 +371,7 @@ impl VoiceBackend for BrowserCallBackend {
             let monitor_pw = Arc::clone(&self.pipewire);
             let monitor_flag = Arc::clone(&self.call_active_flag);
             let active_sels = self.spec.selectors.active_call.clone();
+            let idle_sels = self.spec.selectors.call_button.clone();
             let backend_name = self.spec.backend_name;
             let display_name = self.spec.display_name;
             inner.monitor_task = Some(tokio::spawn(async move {
@@ -352,7 +379,7 @@ impl VoiceBackend for BrowserCallBackend {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut missing_streak = 0u8;
+                let mut saw_idle = false;
                 loop {
                     ticker.tick().await;
                     if !monitor_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -362,24 +389,19 @@ impl VoiceBackend for BrowserCallBackend {
                     if !inner.call_active {
                         break;
                     }
-                    let still_active = if let Some(browser) = inner.browser.as_mut()
+                    if let Some(browser) = inner.browser.as_mut()
                         && browser.is_alive()
                     {
-                        match browser.find_visible_selector(&active_sels).await {
-                            Ok(Some(_)) => true,
-                            Ok(None) => false,
-                            Err(_) => true, // transient CDP hiccup; wait for next tick
+                        let idle =
+                            matches!(browser.find_visible_selector(&active_sels).await, Ok(None))
+                                && matches!(
+                                    browser.find_visible_selector(&idle_sels).await,
+                                    Ok(Some(_))
+                                );
+                        if !idle || !saw_idle {
+                            saw_idle = idle;
+                            continue;
                         }
-                    } else {
-                        false
-                    };
-                    if still_active {
-                        missing_streak = 0;
-                        continue;
-                    }
-                    missing_streak = missing_streak.saturating_add(1);
-                    if missing_streak < 2 {
-                        continue;
                     }
                     info!(
                         backend = backend_name,
@@ -389,9 +411,9 @@ impl VoiceBackend for BrowserCallBackend {
                     inner.call_active = false;
                     if let Some(h) = inner.downlink_task.take() {
                         h.abort();
+                        let _ = h.await;
                     }
                     let events_tx = inner.events.clone();
-                    drop(inner);
                     {
                         let mut pw = monitor_pw.lock().await;
                         pw.stop_streams().await;
@@ -416,11 +438,15 @@ impl VoiceBackend for BrowserCallBackend {
             self.call_active_flag
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut inner = self.inner.lock().await;
+            if !inner.call_active {
+                return Ok(());
+            }
             if let Some(handle) = inner.monitor_task.take() {
                 handle.abort();
             }
             if let Some(handle) = inner.downlink_task.take() {
                 handle.abort();
+                let _ = handle.await;
             }
 
             if let Some(browser) = inner.browser.as_mut()
@@ -532,6 +558,7 @@ impl VoiceBackend for BrowserCallBackend {
             }
             if let Some(handle) = inner.downlink_task.take() {
                 handle.abort();
+                let _ = handle.await;
             }
             if let Some(browser) = inner.browser.take() {
                 browser.close().await;
