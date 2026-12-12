@@ -201,6 +201,24 @@ No audio leaves the Echo Dot while listening for wake words. See **[docs/WAKEWOR
 
 ---
 
+## Server-Initiated Calls (HTTP API)
+
+The bridge serves a small JSON API on the same port as the satellite WebSocket. Every request needs `Authorization: Bearer $DOTDOT_TOKEN`.
+
+| Request | Result |
+| :--- | :--- |
+| `GET /api/devices` | Connected Echo Dots with `muted`, `allow_server_initiated_calls`, and `in_call` |
+| `POST /api/calls` `{"device_id": "echo-dot-1", "prompt": "optional opening"}` | Starts a call on that device and returns its `call_id` |
+| `POST /api/calls/stop` | Ends the active call (`stopped`), or returns `idle` if none is active |
+
+An Echo Dot answers only if its config sets `allow_server_initiated_calls = true` and hardware mute is off. It chimes before it opens the microphone. After the opening, the device has 15 seconds by default for a spoken reply. A sustained reply switches the call to the normal idle timeout. ChatGPT Dot submits the optional prompt as text. The modular pipeline reads it aloud. Muse accepts calls with an empty or omitted prompt.
+
+```sh
+curl -H "Authorization: Bearer $DOTDOT_TOKEN" -d '{"device_id":"echo-dot-1"}' http://127.0.0.1:8765/api/calls
+```
+
+---
+
 ## CLI Reference
 
 | Command | Description |
