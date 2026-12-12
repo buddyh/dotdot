@@ -98,6 +98,23 @@ impl VoiceBackend for ChatGptDotBackend {
         self.inner.start_call()
     }
 
+    fn start_proactive_call(
+        &self,
+        prompt: Option<String>,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.start_call().await?;
+            let Some(text) = prompt.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+                return Ok(());
+            };
+            if let Err(err) = self.inner.submit_prompt(text).await {
+                let _ = self.stop_call("proactive_prompt_failed".to_string()).await;
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>> {
         self.inner.stop_call(reason)
     }

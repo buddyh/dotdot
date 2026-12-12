@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use tokio::io::AsyncReadExt;
@@ -28,7 +28,6 @@ use crate::satellite::wakeword::start_wake_word_worker;
 const BACKOFF_INITIAL_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 30_000;
 const HEALTHY_SESSION_RESET: Duration = Duration::from_secs(30);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const READ_LIVENESS_TIMEOUT: Duration = Duration::from_secs(55);
 /// Window after a local button/wake-word trigger during which the satellite permits opening `call.sock`.
@@ -189,9 +188,10 @@ impl SatelliteDaemon {
             format!("Bearer {}", self.token).parse()?,
         );
 
-        let (ws_stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out connecting to {}", sat.bridge_url))??;
+        let (ws_stream, _) =
+            tokio::time::timeout(crate::protocol::HANDSHAKE_TIMEOUT, connect_async(request))
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out connecting to {}", sat.bridge_url))??;
 
         // Discard any wake-word or button presses queued while disconnected so stale triggers
         // can never silently open the microphone upon reconnect.
@@ -212,6 +212,7 @@ impl SatelliteDaemon {
                 channels: self.config.pipewire.channels,
                 frame_ms: self.config.pipewire.frame_ms,
             },
+            allow_server_initiated_calls: sat.allow_server_initiated_calls,
         };
         ws_sink.send(Message::Text(hello.to_json()?.into())).await?;
 
@@ -238,7 +239,7 @@ impl SatelliteDaemon {
                 }
                 _ = ping_ticker.tick() => {
                     if last_rx_at.elapsed() >= READ_LIVENESS_TIMEOUT {
-                        bail!("bridge connection timed out (no frames received for {}s)", READ_LIVENESS_TIMEOUT.as_secs());
+                        break Err(anyhow::anyhow!("bridge connection timed out (no frames received for {}s)", READ_LIVENESS_TIMEOUT.as_secs()));
                     }
                     if let Some(started) = local_call_started_at
                         && started.elapsed() >= LOCAL_MAX_CALL_DURATION
@@ -391,6 +392,26 @@ impl SatelliteDaemon {
                                 Ok(ControlMessage::Earcon { name }) => {
                                     earcon.play(&name);
                                 }
+                                Ok(ControlMessage::ProactiveStart { call_id }) => {
+                                    let in_call = session_state.is_active() || local_call_started_at.is_some();
+                                    let ack = match accept_proactive_start(&self.config, in_call, ring, earcon, is_muted, frame_bytes, &uplink_tx).await {
+                                        Ok(capture) => {
+                                            is_call_active.store(true, Ordering::Release);
+                                            session_state = SessionState::Connecting;
+                                            info!(call_id, "Accepted server-initiated call");
+                                            local_call_started_at = Some(Instant::now());
+                                            uplink_task = Some(capture);
+                                            ControlMessage::ProactiveAck { call_id, accepted: true, reason: None }
+                                        }
+                                        Err(reason) => {
+                                            warn!(call_id, reason, "Refused server-initiated call; keeping mic closed");
+                                            ControlMessage::ProactiveAck { call_id, accepted: false, reason: Some(reason.to_string()) }
+                                        }
+                                    };
+                                    if let Err(err) = ws_sink.send(Message::Text(ack.to_json()?.into())).await {
+                                        break Err(err.into());
+                                    }
+                                }
                                 Ok(ControlMessage::Ping { ts }) => {
                                     let pong = ControlMessage::Pong { ts };
                                     if let Err(err) = ws_sink.send(Message::Text(pong.to_json()?.into())).await {
@@ -435,6 +456,58 @@ impl SatelliteDaemon {
         let _ = playback_tx.try_send(PlaybackCommand::Stop);
         result
     }
+}
+
+async fn accept_proactive_start(
+    config: &AppConfig,
+    in_call: bool,
+    ring: &RingController,
+    earcon: &EarconPlayer,
+    is_muted: &Arc<AtomicBool>,
+    frame_bytes: usize,
+    uplink_tx: &mpsc::Sender<Vec<u8>>,
+) -> Result<JoinHandle<()>, &'static str> {
+    let sat = &config.satellite;
+    if !sat.allow_server_initiated_calls {
+        return Err("opted_out");
+    }
+    if in_call {
+        return Err("busy");
+    }
+    let muted =
+        || is_muted.load(Ordering::Acquire) || MuteWatcher::new(&sat.mute_state_file).read_muted();
+    if muted() {
+        return Err("muted");
+    }
+    let mut speaker = SpeakerPlayback::new(
+        &sat.pipewire_runtime_dir,
+        config.pipewire.sample_rate,
+        config.pipewire.channels,
+    );
+    let chime = earcon.play_proactive_chime(
+        &sat.proactive_earcon,
+        &mut speaker,
+        config.pipewire.sample_rate,
+        config.pipewire.channels,
+    );
+    let playback = tokio::time::timeout(crate::protocol::HANDSHAKE_TIMEOUT, chime).await;
+    if !matches!(playback, Ok(Ok(()))) {
+        warn!(?playback, "Proactive call chime failed");
+        speaker.stop().await;
+        return Err("chime_failed");
+    }
+    if muted() {
+        return Err("muted");
+    }
+    if let Err(err) = ring.set_state(SessionState::Connecting) {
+        warn!(%err, "Failed to show proactive call on LED ring");
+    }
+    Ok(spawn_uplink_capture(
+        sat.call_mic_sock.clone(),
+        frame_bytes,
+        is_muted.clone(),
+        uplink_tx.clone(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -651,4 +724,102 @@ fn spawn_uplink_capture(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::net::UnixListener;
+
+    struct ProactiveFixture {
+        dir: TempDir,
+        config: AppConfig,
+        ring: RingController,
+        call_sock: UnixListener,
+    }
+
+    fn proactive_fixture(allow: bool, hardware_muted: bool) -> ProactiveFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.satellite.allow_server_initiated_calls = allow;
+        config.satellite.mute_state_file = dir.path().join("muted").display().to_string();
+        config.satellite.call_mic_sock = dir.path().join("call.sock").display().to_string();
+        std::fs::write(
+            &config.satellite.mute_state_file,
+            if hardware_muted { "1\n" } else { "0\n" },
+        )
+        .unwrap();
+        let call_sock = UnixListener::bind(&config.satellite.call_mic_sock).unwrap();
+        ProactiveFixture {
+            ring: RingController::new(dir.path().join("ring-control")),
+            dir,
+            config,
+            call_sock,
+        }
+    }
+
+    async fn answer(
+        fixture: &ProactiveFixture,
+        playback_exit: u8,
+    ) -> Result<JoinHandle<()>, &'static str> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let player = fixture.dir.path().join("biscuit-earcon");
+        std::fs::write(
+            &player,
+            format!("#!/bin/sh\nif [ \"$1\" = --path ]; then echo /chime.wav; else exit {playback_exit}; fi\n"),
+        ).unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let earcon = EarconPlayer::new("", true).with_binary(player);
+        let (uplink_tx, _uplink_rx) = mpsc::channel(4);
+        let is_muted = Arc::new(AtomicBool::new(false));
+        accept_proactive_start(
+            &fixture.config,
+            false,
+            &fixture.ring,
+            &earcon,
+            &is_muted,
+            DEFAULT_FRAME_BYTES,
+            &uplink_tx,
+        )
+        .await
+    }
+
+    async fn mic_opened(fixture: &ProactiveFixture) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), fixture.call_sock.accept())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn opted_out_satellite_refuses_and_keeps_mic_closed() {
+        let fixture = proactive_fixture(false, false);
+        assert_eq!(answer(&fixture, 0).await.err(), Some("opted_out"));
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn hardware_muted_satellite_refuses_and_keeps_mic_closed() {
+        let fixture = proactive_fixture(true, true);
+        assert_eq!(answer(&fixture, 0).await.err(), Some("muted"));
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn failed_chime_refuses_and_keeps_mic_closed() {
+        let fixture = proactive_fixture(true, false);
+        assert_eq!(answer(&fixture, 1).await.err(), Some("chime_failed"));
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn opted_in_unmuted_satellite_chimes_then_opens_mic() {
+        let fixture = proactive_fixture(true, false);
+        let capture = answer(&fixture, 0)
+            .await
+            .expect("opted-in unmuted satellite accepts");
+        assert!(mic_opened(&fixture).await);
+        capture.abort();
+    }
 }
