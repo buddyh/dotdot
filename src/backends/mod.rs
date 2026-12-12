@@ -2,6 +2,7 @@ pub mod browser_call;
 pub mod chatgpt_dot;
 pub mod modular;
 pub mod muse_gadget;
+mod proactive_watcher;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,6 +38,12 @@ pub enum BackendEvent {
         code: String,
         message: String,
     },
+    /// Reserved for the bridge to mark the end of a call in the backend event queue.
+    Fence(u64),
+    ProactiveCall {
+        device_id: String,
+        prompt: String,
+    },
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -45,6 +52,12 @@ pub trait VoiceBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
+    fn start_proactive_call(
+        &self,
+        _prompt: Option<String>,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.start_call()
+    }
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
@@ -71,13 +84,13 @@ pub fn create_backend(config: AppConfig, dotenv_path: Option<PathBuf>) -> Arc<dy
     create_backend_for_kind(config.bridge.backend, config, dotenv_path)
 }
 
-/// Instantiate every unique backend referenced by `bridge.backend` and `bridge.routes`.
+/// Instantiate each backend used by a call route or the ChatGPT message watcher.
 pub fn create_backends(
     config: &AppConfig,
     dotenv_path: Option<PathBuf>,
 ) -> HashMap<BackendKind, Arc<dyn VoiceBackend>> {
     let mut map = HashMap::new();
-    for kind in config.bridge.active_backends() {
+    for kind in config.active_backends() {
         map.insert(
             kind,
             create_backend_for_kind(kind, config.clone(), dotenv_path.clone()),
