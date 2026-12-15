@@ -116,9 +116,7 @@ impl SatelliteDaemon {
             // Always drop active-call state, stop playback, and clear ring on disconnect.
             is_call_active.store(false, Ordering::Release);
             let _ = playback_tx.try_send(PlaybackCommand::Stop);
-            if !is_muted.load(Ordering::Acquire) {
-                let _ = ring.clear();
-            }
+            let _ = ring.clear();
 
             if *shutdown.borrow() {
                 break;
@@ -163,9 +161,7 @@ impl SatelliteDaemon {
         }
         let _ = playback_tx.try_send(PlaybackCommand::Stop);
         playback_task.abort();
-        if !is_muted.load(Ordering::Acquire) {
-            let _ = ring.clear();
-        }
+        let _ = ring.clear();
         Ok(())
     }
 
@@ -266,6 +262,7 @@ impl SatelliteDaemon {
                 Ok(()) = mute_rx.changed() => {
                     let muted = *mute_rx.borrow_and_update();
                     info!(muted, "Hardware mute changed");
+                    let _ = ring.sync_state(session_state, muted);
                     if muted {
                         stop_uplink_capture(&mut uplink_task);
                     } else if session_state.is_active()
@@ -400,9 +397,10 @@ impl SatelliteDaemon {
                                 Ok(ControlMessage::Pong { .. }) => {}
                                 Ok(ControlMessage::Error { code, message }) => {
                                     warn!(%code, %message, "Bridge reported error");
-                                    if !is_muted.load(Ordering::Acquire) {
-                                        let _ = ring.set_state(SessionState::Error);
-                                    }
+                                    let _ = ring.sync_state(
+                                        SessionState::Error,
+                                        is_muted.load(Ordering::Acquire),
+                                    );
                                 }
                                 Ok(_) => {}
                                 Err(err) => {
@@ -465,10 +463,8 @@ fn update_session_state(
     let active = next.is_active();
     is_call_active.store(active, Ordering::Release);
 
-    // Do not overwrite Nura's hardware red mute LED while muted.
-    if !is_muted.load(Ordering::Acquire) {
-        let _ = ring.set_state(next);
-    }
+    // Clear our call layers while muted; Nura owns the separate red mute layer.
+    let _ = ring.sync_state(next, is_muted.load(Ordering::Acquire));
 
     if active {
         // Privacy invariant: only permit opening `call.sock` if a local Action button or
@@ -651,4 +647,66 @@ fn spawn_uplink_capture(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use tempfile::tempdir;
+
+    #[test]
+    fn muted_hangup_clears_call_ring_without_clearing_native_mute() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("ring-control");
+        let c_path = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let ring = RingController::new(fifo);
+        let muted = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(AtomicBool::new(true));
+        let mut current = SessionState::Listening;
+        let mut armed = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
+        let mut started = Some(Instant::now());
+        let mut uplink_task = None;
+        let (playback_tx, mut playback_rx) = mpsc::channel(8);
+        let (uplink_tx, _uplink_rx) = mpsc::channel(8);
+
+        update_session_state(
+            &mut current,
+            SessionState::Idle,
+            Some("trigger_toggle:button"),
+            &mut armed,
+            &mut started,
+            &muted,
+            &active,
+            &ring,
+            &playback_tx,
+            &mut uplink_task,
+            "/unused/call.sock",
+            DEFAULT_FRAME_BYTES,
+            &uplink_tx,
+        );
+
+        assert_eq!(current, SessionState::Idle);
+        assert!(!active.load(Ordering::Acquire));
+        assert!(muted.load(Ordering::Acquire));
+        assert!(armed.is_none() && started.is_none());
+        assert!(matches!(playback_rx.try_recv(), Ok(PlaybackCommand::Stop)));
+        let mut bytes = [0u8; 1024];
+        let n = reader.read(&mut bytes).unwrap();
+        assert!(n > 0, "muted hang-up must remove the call animations");
+        let commands = std::str::from_utf8(&bytes[..n]).unwrap();
+        assert!(commands.contains("stop act_listening\n"));
+        assert!(commands.contains("stop act_thinking\n"));
+        assert!(commands.lines().all(|line| line.starts_with("stop act_")));
+        assert!(!commands.contains("act_mute"));
+    }
 }
