@@ -960,6 +960,17 @@ struct ActiveCall {
     task: JoinHandle<()>,
 }
 
+/// Aborts the call task when dropped. A stop cancelled while it waits for the
+/// task (bridge shutdown's grace period ending, say) must not leave the task
+/// running detached, since it is already out of `Inner::active`.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Inner {
     events: Option<mpsc::Sender<BackendEvent>>,
     active: Option<ActiveCall>,
@@ -1643,19 +1654,20 @@ impl VoiceBackend for MuseGadgetBackend {
                 let mut inner = self.inner.lock().await;
                 (inner.active.take(), inner.events.clone())
             };
-            if let Some(mut call) = active {
+            if let Some(ActiveCall { cmd_tx, task }) = active {
+                let mut task = AbortOnDrop(task);
                 // A stalled socket can also leave the audio command queue full.
                 let shutdown = async {
-                    let _ = call.cmd_tx.send(CallCommand::Stop(reason.clone())).await;
-                    let _ = (&mut call.task).await;
+                    let _ = cmd_tx.send(CallCommand::Stop(reason.clone())).await;
+                    let _ = (&mut task.0).await;
                 };
                 if tokio::time::timeout(Duration::from_secs(4), shutdown)
                     .await
                     .is_err()
                 {
                     warn!(%reason, "Muse call task did not finish within 4s; aborting");
-                    call.task.abort();
-                    let _ = call.task.await;
+                    task.0.abort();
+                    let _ = (&mut task.0).await;
                     if let Some(tx) = &events_tx {
                         let idle = BackendEvent::State {
                             state: SessionState::Idle,
@@ -1735,6 +1747,35 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(BackendEvent::State {
             state: SessionState::Idle, reason: Some(reason)
         }) if reason == "button"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_stop_aborts_the_call_task() {
+        let backend = MuseGadgetBackend::new(AppConfig::default(), None);
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            // Takes the Stop but never finishes, like a hang-up stuck on the socket.
+            let _keep = (cmd_rx, alive_tx);
+            std::future::pending::<()>().await;
+        });
+        let handle = task.abort_handle();
+        backend.inner.lock().await.active = Some(ActiveCall { cmd_tx, task });
+
+        // Cancel the stop while it is still waiting on the call task.
+        let interrupted = tokio::time::timeout(
+            Duration::from_millis(100),
+            backend.stop_call("button".into()),
+        )
+        .await;
+        assert!(interrupted.is_err(), "stop should still be waiting");
+        assert!(backend.inner.lock().await.active.is_none());
+
+        tokio::time::timeout(Duration::from_secs(1), alive_rx)
+            .await
+            .expect("call task kept running after its stop was cancelled")
+            .unwrap_err();
+        assert!(handle.is_finished());
     }
 
     #[tokio::test]
