@@ -392,18 +392,23 @@ impl Bridge {
                 device.pending_ack = None;
             }
             self.clear_call(call_id);
-            self.send_control(
-                device_id,
-                conn_id,
-                ControlMessage::State {
-                    state: SessionState::Idle,
-                    reason: Some("proactive_not_accepted".to_string()),
-                },
-            );
-            if timed_out && let Some((_, close)) = self.sender(device_id, conn_id) {
-                warn!(%device_id, conn_id, "Satellite never answered ProactiveStart; disconnecting");
-                self.unregister(device_id, conn_id);
-                close.notify_one();
+            // A Dot that refused never left Idle, and an Idle here would clear
+            // a local trigger the person just made. Only a Dot that never
+            // answered may have opened its mic.
+            if timed_out {
+                self.send_control(
+                    device_id,
+                    conn_id,
+                    ControlMessage::State {
+                        state: SessionState::Idle,
+                        reason: Some("proactive_not_accepted".to_string()),
+                    },
+                );
+                if let Some((_, close)) = self.sender(device_id, conn_id) {
+                    warn!(%device_id, conn_id, "Satellite never answered ProactiveStart; disconnecting");
+                    self.unregister(device_id, conn_id);
+                    close.notify_one();
+                }
             }
             return Err(err);
         }
@@ -2137,6 +2142,33 @@ mod tests {
             (409, Some("call_cancelled"))
         );
         expect_state(&mut b, SessionState::Idle).await;
+        expect_silent(&mut b).await;
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(false));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn refused_proactive_call_sends_no_idle() {
+        let bridge = TestBridge::start(Arc::new(FakeBackend::default())).await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        let ControlMessage::ProactiveStart { call_id } = next_control(&mut b).await else {
+            panic!("expected ProactiveStart");
+        };
+        send(
+            &mut b,
+            ControlMessage::ProactiveAck {
+                call_id,
+                accepted: false,
+                reason: Some("busy".into()),
+            },
+        )
+        .await;
+        let (status, body) = request.await.unwrap();
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (403, Some("device_rejected"))
+        );
         expect_silent(&mut b).await;
         assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(false));
         bridge.shutdown().await;
