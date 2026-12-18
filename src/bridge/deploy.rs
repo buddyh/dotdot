@@ -140,10 +140,10 @@ struct SatelliteOnlyToml {
 /// their default values. That keeps the config readable by a v0.2.0 release binary.
 const POST_V0_2_0_SATELLITE_KEYS: &[&str] = &["allow_server_initiated_calls", "proactive_earcon"];
 
-/// Render a satellite-only TOML configuration containing ONLY `[satellite]`.
-pub fn render_satellite_toml(config: &AppConfig) -> Result<String> {
-    let mut satellite = toml::Table::try_from(&config.satellite)
-        .context("failed to serialize satellite-only TOML config")?;
+/// Serialize `[satellite]` and drop post-v0.2.0 keys that hold their default values.
+fn satellite_table(sat: &SatelliteConfig) -> Result<toml::Table> {
+    let mut satellite =
+        toml::Table::try_from(sat).context("failed to serialize satellite-only TOML config")?;
     let defaults = toml::Table::try_from(SatelliteConfig::default())
         .context("failed to serialize default satellite config")?;
     for key in POST_V0_2_0_SATELLITE_KEYS {
@@ -151,6 +151,12 @@ pub fn render_satellite_toml(config: &AppConfig) -> Result<String> {
             satellite.remove(*key);
         }
     }
+    Ok(satellite)
+}
+
+/// Render a satellite-only TOML configuration containing ONLY `[satellite]`.
+pub fn render_satellite_toml(config: &AppConfig) -> Result<String> {
+    let satellite = satellite_table(&config.satellite)?;
     let wrapper = SatelliteOnlyToml { satellite };
     let body = toml::to_string_pretty(&wrapper)
         .context("failed to serialize satellite-only TOML config")?;
@@ -198,6 +204,33 @@ pub fn resolve_satellite_binary_source(config: &AppConfig) -> BinarySource {
     }
 }
 
+/// Refuse settings the release binary can't read before deploy writes anything.
+///
+/// The release archive is v0.2.0, which rejects unknown `[satellite]` keys. If the config
+/// needs a newer key (for example `allow_server_initiated_calls = true`), the satellite would
+/// fail to start on that config, so require a binary built from this checkout instead.
+pub fn ensure_binary_supports_config(config: &AppConfig, source: &BinarySource) -> Result<()> {
+    if !matches!(source, BinarySource::ReleaseTarball { .. }) {
+        return Ok(());
+    }
+    let satellite = satellite_table(&config.satellite)?;
+    let unsupported: Vec<&str> = POST_V0_2_0_SATELLITE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| satellite.contains_key(*key))
+        .collect();
+    if !unsupported.is_empty() {
+        bail!(
+            "satellite.{} needs a newer satellite than the release archive ({}), which rejects \
+             these settings. Build the satellite locally (target/aarch64-unknown-linux-musl/release/dotdot) \
+             or set deploy.satellite_binary_path, or reset these settings to their defaults.",
+            unsupported.join(", satellite."),
+            source.describe()
+        );
+    }
+    Ok(())
+}
+
 pub fn resolve_sherpa_lib_path(config: &AppConfig) -> Option<PathBuf> {
     let configured = config.deploy.sherpa_lib_path.trim();
     if configured.is_empty() {
@@ -236,6 +269,7 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
 
     // 2. Upload aarch64-unknown-linux-musl dotdot binary.
     let bin_source = resolve_satellite_binary_source(config);
+    ensure_binary_supports_config(config, &bin_source)?;
     steps.push(DeployStep {
         name: "upload-binary".to_string(),
         summary: format!("Install aarch64 dotdot binary to {remote_bin}"),
@@ -783,6 +817,52 @@ mod tests {
         let parsed: AppConfig = toml::from_str(&rendered).unwrap();
         assert!(parsed.satellite.allow_server_initiated_calls);
         assert_eq!(parsed.satellite.proactive_earcon, "wake");
+    }
+
+    fn release_source() -> BinarySource {
+        BinarySource::ReleaseTarball {
+            url: GITHUB_RELEASE_ARCHIVE_URL.to_string(),
+            checksums_url: GITHUB_RELEASE_CHECKSUMS_URL.to_string(),
+        }
+    }
+
+    #[test]
+    fn release_binary_refuses_server_initiated_call_opt_in() {
+        let mut cfg = AppConfig::default();
+        ensure_binary_supports_config(&cfg, &release_source()).unwrap();
+
+        cfg.satellite.allow_server_initiated_calls = true;
+        let err = ensure_binary_supports_config(&cfg, &release_source())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("allow_server_initiated_calls"), "{err}");
+        assert!(err.contains("deploy.satellite_binary_path"), "{err}");
+
+        // A binary built from this checkout understands the setting.
+        let local = BinarySource::LocalFile(PathBuf::from("/tmp/dotdot"));
+        ensure_binary_supports_config(&cfg, &local).unwrap();
+    }
+
+    #[test]
+    fn release_binary_refuses_custom_proactive_earcon() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.proactive_earcon = "wake".to_string();
+        let err = ensure_binary_supports_config(&cfg, &release_source())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proactive_earcon"), "{err}");
+    }
+
+    #[test]
+    fn deploy_plan_with_opt_in_fails_before_any_step_when_using_release() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.allow_server_initiated_calls = true;
+        // Only meaningful when no local or configured ARM build is present.
+        if resolve_satellite_binary_source(&cfg) != release_source() {
+            return;
+        }
+        let err = build_deploy_plan(&cfg, "token").unwrap_err().to_string();
+        assert!(err.contains("allow_server_initiated_calls"), "{err}");
     }
 
     #[test]
