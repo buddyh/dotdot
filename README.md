@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/buddyh/dotdot)](https://github.com/buddyh/dotdot/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a low-latency Wi-Fi voice satellite for **ChatGPT Dot**, **Meta Muse**, or any open, self-hosted voice AI stack — compiled into a single Rust binary (`dotdot`).
+Turn a 2nd-generation Amazon Echo Dot (`biscuit`) running [Nura / postmarketOS](https://github.com/liamtw22/pmaports-biscuit/blob/main/installer/INSTALL.md) into a low-latency Wi-Fi voice satellite for **OpenAI dot**, **Meta Muse**, or any open, self-hosted voice AI stack — compiled into a single Rust binary (`dotdot`).
 
 **[Watch the video demo on X →](https://x.com/buddyhadry/status/2131060566861213874)**
 
@@ -40,7 +40,7 @@ A single Rust binary (`dotdot`, crate `dotdot-bridge`) runs both sides of the li
 ```
 
 - **Zero idle audio streaming:** Audio only leaves the Echo Dot when you press the Action button or speak a local on-device wake word.
-- **Multi-assistant & custom wake words:** Configure one or more assistants (e.g., `"Hey Dot"` → ChatGPT Dot, `"Hey Muse"` → Meta Muse, or any custom phrases) in `[bridge.routes]` and `satellite.wake_word_phrase`.
+- **Multi-assistant & custom wake words:** Configure one or more assistants (e.g., `"Hey Dot"` → OpenAI dot, `"Hey Muse"` → Meta Muse, or any custom phrases) in `[bridge.routes]` and `satellite.wake_word_phrase`.
 - **Desktop audio isolation:** For `chatgpt-dot-call`, the bridge creates dedicated PipeWire virtual nodes (`dotdot_mic_sink`, `dotdot_mic`, `dotdot_spk_sink`) without touching your default mic or speakers. Native API backends like `muse-gadget-call` and `modular-pipeline` don't need Chrome or PipeWire at all.
 - **CPU isolation on the Echo Dot:** The OpenRC service pins `dotdot satellite` to CPUs `1-3` via `taskset`, leaving CPU `0` clear for Wi-Fi, USB, and kernel IRQs.
 
@@ -100,7 +100,7 @@ The interactive wizard detects your LAN IP and Echo Dot mDNS hostname, creates `
 You can also script it non-interactively:
 
 ```sh
-# Both ChatGPT Dot and Meta Muse with custom wake words:
+# Both OpenAI dot and Meta Muse with custom wake words:
 dotdot init --non-interactive --assistants dot,muse \
   --wake-word dot="hey dot" \
   --wake-word muse="hey muse"
@@ -110,7 +110,7 @@ The first assistant handles the Action button. For several phrases on one assist
 
 ### 3. Connect your chosen backend(s)
 
-- **ChatGPT Dot (`chatgpt-dot-call`):** Run `dotdot login` to open a visible Chrome window against `.chromium-profile/` and complete your one-time sign-in. Close the window once you land on your Dot page.
+- **OpenAI dot (`chatgpt-dot-call`):** Run `dotdot login` to open a visible Chrome window against `.chromium-profile/` and complete your one-time sign-in. Close the window once you land on your Dot page.
 - **Meta Muse (`muse-gadget-call`):** Follow the 3-minute one-time BLE pairing guide in **[docs/MUSE.md](docs/MUSE.md)** (no VM hosting or browser required).
 - **Modular API Pipeline (`modular-pipeline`):** Point `stt_base_url`, `llm_base_url`, and `tts_base_url` in `config.local.toml` at your OpenAI-compatible endpoints (e.g. Faster-Whisper, Ollama/llama.cpp, Kokoro/Piper). See [`config.example.toml`](config.example.toml).
 
@@ -120,7 +120,7 @@ The first assistant handles the Action button. For several phrases on one assist
 dotdot doctor --check-selectors --check-ssh
 ```
 
-Verifies config/token validity, PipeWire tools, Chrome profile (if using ChatGPT Dot), Muse Gadget pairing (if using Meta Muse), SSH reachability to the Echo Dot, and (with `--check-selectors`) live DOM selectors.
+Verifies config/token validity, PipeWire tools, Chrome profile (if using OpenAI dot), Muse Gadget pairing (if using Meta Muse), SSH reachability to the Echo Dot, and (with `--check-selectors`) live DOM selectors.
 
 ### 5. Deploy to the Echo Dot
 
@@ -181,7 +181,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 Out of the box, sessions start and stop with the Echo Dot's physical Action button (`enable_action_button = true`, `enable_wake_word = false`).
 
-With on-device open-vocabulary keyword spotting (`sherpa-onnx` + `onnxruntime`), you can listen for **one or multiple custom phrases** simultaneously — e.g. `"Hey Dot"` for ChatGPT Dot and `"Hey Muse"` for Meta Muse (or any custom phrase like `"Hey Jarvis"`):
+With on-device open-vocabulary keyword spotting (`sherpa-onnx` + `onnxruntime`), you can listen for **one or multiple custom phrases** simultaneously — e.g. `"Hey Dot"` for OpenAI dot and `"Hey Muse"` for Meta Muse (or any custom phrase like `"Hey Jarvis"`):
 
 ```toml
 [bridge]
@@ -224,7 +224,7 @@ curl -H "Authorization: Bearer $DOTDOT_TOKEN" -d '{"device_id":"echo-dot-1"}' ht
 | Command | Description |
 | :--- | :--- |
 | `dotdot init [--assistants dot,muse] [--wake-word dot="hey jarvis"] [--non-interactive]` | Interactive/scriptable setup creating `config.local.toml`, custom wake-word routes, and `.env` |
-| `dotdot login` | Launch visible Chrome/Chromium against `.chromium-profile/` for one-time ChatGPT Dot login |
+| `dotdot login` | Launch visible Chrome/Chromium against `.chromium-profile/` for one-time OpenAI dot login |
 | `dotdot doctor [--check-selectors] [--check-ssh]` | Check local prerequisites, PipeWire, Chrome profile, Muse Gadget pairing, SSH connectivity, and optional CDP selectors |
 | `dotdot deploy [--dry-run]` | Ship the `aarch64-musl` binary, satellite config, OpenRC service, and optional wake-word files to the Echo Dot |
 | `dotdot bridge [--config <PATH>] [--dotenv <PATH>]` | Run the Wi-Fi voice bridge on the Linux host |
