@@ -538,7 +538,7 @@ async fn accept_proactive_start(
         return Err(reason);
     }
     // The ring is the only visible sign that a remote call holds the mic open.
-    match ring.set_state(SessionState::Connecting) {
+    match ring.sync_state(SessionState::Connecting, is_muted.load(Ordering::Acquire)) {
         Ok(true) => {}
         indicator => {
             warn!(?indicator, "Failed to show proactive call on LED ring");
