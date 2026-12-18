@@ -151,6 +151,9 @@ struct ActiveCall {
     last_activity_at: Instant,
     reply_samples: usize,
     stop_audio: watch::Sender<()>,
+    /// For a proactive reservation: set once its ack wait is over, to whether
+    /// a stop cancelled it.
+    settled: Option<watch::Receiver<Option<bool>>>,
 }
 
 impl ActiveCall {
@@ -174,6 +177,7 @@ impl ActiveCall {
             last_activity_at: now,
             reply_samples: 0,
             stop_audio: watch::channel(()).0,
+            settled: None,
         }
     }
 
@@ -390,7 +394,7 @@ impl Bridge {
         // Reserve the call slot under a brief lock. Waiting for the ack happens
         // without it so stops, mute and other devices are not held up.
         let guard = self.call_mutex.lock().await;
-        let (call_id, conn_id, ack) = {
+        let (call_id, conn_id, ack, settled) = {
             let mut devices = self.devices.lock().unwrap();
             let device = devices
                 .get_mut(device_id)
@@ -412,6 +416,7 @@ impl Bridge {
             }
             let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
             let (ack_tx, ack_rx) = oneshot::channel();
+            let (settled_tx, settled_rx) = watch::channel(None);
             device.pending_ack = Some((call_id, ack_tx));
             let mut reserved = ActiveCall::new(
                 call_id,
@@ -422,8 +427,9 @@ impl Bridge {
                 Instant::now(),
             );
             reserved.opening = prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+            reserved.settled = Some(settled_rx);
             *call = Some(reserved);
-            (call_id, device.conn_id, ack_rx)
+            (call_id, device.conn_id, ack_rx, settled_tx)
         };
         let sent = self.send_control(
             device_id,
@@ -444,6 +450,8 @@ impl Bridge {
             .unwrap()
             .as_ref()
             .is_some_and(|c| c.call_id == call_id && c.phase == CallPhase::Starting);
+        // Local starts held behind this reservation retry once we release the lock.
+        settled.send_replace(Some(!reserved));
         let online = self.sender(device_id, conn_id).is_some();
         let timed_out = matches!(outcome, Some(Err(_)));
         let refusal = match outcome {
@@ -516,29 +524,65 @@ impl Bridge {
         source_label: &str,
         keyword: Option<&str>,
     ) {
-        let _guard = self.call_mutex.lock().await;
-        if self.sender(device_id, conn_id).is_none() {
-            return;
-        }
-        let owner = self.call.lock().unwrap().as_ref().map(|c| c.conn_id);
-        match owner {
-            Some(owner) if owner == conn_id => {
-                debug!(source = source_label, "Call already active; ignoring start");
+        let mut waited_for = None;
+        let _guard = loop {
+            let guard = self.call_mutex.lock().await;
+            if self.sender(device_id, conn_id).is_none() {
                 return;
             }
-            Some(_) => {
-                self.send_control(
-                    device_id,
-                    conn_id,
-                    ControlMessage::Error {
-                        code: "bridge_busy".to_string(),
-                        message: "another device is in a call".to_string(),
-                    },
-                );
-                return;
+            let current = self.call.lock().unwrap().as_ref().map(|c| {
+                let pending = (c.origin == CallOrigin::Proactive && c.phase == CallPhase::Starting)
+                    .then(|| c.settled.clone())
+                    .flatten();
+                (c.conn_id, c.call_id, pending)
+            });
+            match current {
+                // A proactive start for this device is still waiting on its ack.
+                // If it is refused this trigger must not be lost, so wait for the
+                // outcome and look again.
+                Some((owner, call_id, Some(mut settled)))
+                    if owner == conn_id && waited_for != Some(call_id) =>
+                {
+                    drop(guard);
+                    debug!(
+                        source = source_label,
+                        call_id, "Holding start until the proactive call settles"
+                    );
+                    let cancelled = tokio::select! {
+                        _ = self.shutting_down() => return,
+                        outcome = tokio::time::timeout(
+                            self.ack_timeout,
+                            settled.wait_for(Option::is_some),
+                        ) => matches!(outcome, Ok(Ok(o)) if *o == Some(true)),
+                    };
+                    // A stop that cancelled the reservation also covers this start.
+                    if cancelled {
+                        debug!(
+                            source = source_label,
+                            "Proactive call was stopped; dropping start"
+                        );
+                        return;
+                    }
+                    waited_for = Some(call_id);
+                }
+                Some((owner, _, _)) if owner == conn_id => {
+                    debug!(source = source_label, "Call already active; ignoring start");
+                    return;
+                }
+                Some(_) => {
+                    self.send_control(
+                        device_id,
+                        conn_id,
+                        ControlMessage::Error {
+                            code: "bridge_busy".to_string(),
+                            message: "another device is in a call".to_string(),
+                        },
+                    );
+                    return;
+                }
+                None => break guard,
             }
-            None => {}
-        }
+        };
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
         let requested = self.config.bridge.resolve_backend_for_keyword(keyword);
         let kind = if self.backends.contains_key(&requested) {
@@ -2605,6 +2649,131 @@ mod tests {
         );
         expect_silent(&mut b).await;
         assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(false));
+        bridge.shutdown().await;
+    }
+
+    fn local_start() -> ControlMessage {
+        ControlMessage::Trigger {
+            action: TriggerAction::Start,
+            source: TriggerSource::WakeWord,
+            keyword: None,
+        }
+    }
+
+    async fn refuse_proactive_start(ws: &mut Satellite, call_id: u64) {
+        send(
+            ws,
+            ControlMessage::ProactiveAck {
+                call_id,
+                accepted: false,
+                reason: Some("chime_failed".into()),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn local_start_during_pending_proactive_start_survives_refusal() {
+        let backend = Arc::new(FakeBackend::default());
+        let bridge = TestBridge::start(Arc::clone(&backend)).await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        let ControlMessage::ProactiveStart { call_id } = next_control(&mut b).await else {
+            panic!("expected ProactiveStart");
+        };
+
+        // The wake word fires while the bridge still waits for the ack.
+        send(&mut b, local_start()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        refuse_proactive_start(&mut b, call_id).await;
+
+        let (status, body) = request.await.unwrap();
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (403, Some("device_rejected"))
+        );
+        expect_state(&mut b, SessionState::Connecting).await;
+        expect_state(&mut b, SessionState::Listening).await;
+        assert!(backend.call_active.load(AtomicOrdering::SeqCst));
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(true));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_start_right_after_a_refusal_starts() {
+        let backend = Arc::new(FakeBackend::default());
+        let bridge = TestBridge::start(Arc::clone(&backend)).await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        let ControlMessage::ProactiveStart { call_id } = next_control(&mut b).await else {
+            panic!("expected ProactiveStart");
+        };
+
+        refuse_proactive_start(&mut b, call_id).await;
+        send(&mut b, local_start()).await;
+
+        let (status, _) = request.await.unwrap();
+        assert_eq!(status, 403);
+        expect_state(&mut b, SessionState::Connecting).await;
+        expect_state(&mut b, SessionState::Listening).await;
+        assert!(backend.call_active.load(AtomicOrdering::SeqCst));
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(true));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_during_pending_proactive_start_drops_a_held_local_start() {
+        let backend = Arc::new(FakeBackend::default());
+        let bridge = TestBridge::start(Arc::clone(&backend)).await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        let ControlMessage::ProactiveStart { .. } = next_control(&mut b).await else {
+            panic!("expected ProactiveStart");
+        };
+
+        send(&mut b, local_start()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(bridge.stop_call().await["status"], "stopped");
+
+        let (status, body) = request.await.unwrap();
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("call_cancelled"))
+        );
+        expect_state(&mut b, SessionState::Idle).await;
+        expect_silent(&mut b).await;
+        assert!(!backend.call_active.load(AtomicOrdering::SeqCst));
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(false));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_start_during_accepted_proactive_start_is_a_no_op() {
+        let bridge = TestBridge::start(Arc::new(FakeBackend::default())).await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        let ControlMessage::ProactiveStart { call_id } = next_control(&mut b).await else {
+            panic!("expected ProactiveStart");
+        };
+
+        send(&mut b, local_start()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send(
+            &mut b,
+            ControlMessage::ProactiveAck {
+                call_id,
+                accepted: true,
+                reason: None,
+            },
+        )
+        .await;
+
+        let (status, _) = request.await.unwrap();
+        assert_eq!(status, 200);
+        expect_state(&mut b, SessionState::Connecting).await;
+        expect_state(&mut b, SessionState::Listening).await;
+        expect_silent(&mut b).await;
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(true));
         bridge.shutdown().await;
     }
 
