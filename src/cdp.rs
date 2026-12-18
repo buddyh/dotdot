@@ -460,6 +460,45 @@ impl CdpBrowser {
         }
     }
 
+    /// Focus the first visible element matching `selectors` and select all of its content,
+    /// so the next [`Self::insert_text`] replaces whatever was there. Returns `false` when no
+    /// such element is visible.
+    pub async fn select_all_in(&mut self, selectors: &[String]) -> Result<bool, CdpError> {
+        let find = first_visible_element_js(selectors)?;
+        let js = format!(
+            r#"(() => {{
+                const el = {find};
+                if (!el) return false;
+                el.focus();
+                if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
+                    el.select();
+                }} else {{
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    const sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }}
+                return true;
+            }})()"#
+        );
+        Ok(self.eval_json(&js).await?.as_bool().unwrap_or(false))
+    }
+
+    /// Text of the first visible element matching `selectors`: `value` for form fields,
+    /// `innerText` otherwise. `None` when no such element is visible.
+    pub async fn visible_text(&mut self, selectors: &[String]) -> Result<Option<String>, CdpError> {
+        let find = first_visible_element_js(selectors)?;
+        let js = format!(
+            r#"(() => {{
+                const el = {find};
+                if (!el) return null;
+                return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? el.value : el.innerText;
+            }})()"#
+        );
+        Ok(self.eval_json(&js).await?.as_str().map(str::to_string))
+    }
+
     pub async fn insert_text(&mut self, text: &str) -> Result<(), CdpError> {
         self.call_page("Input.insertText", json!({ "text": text }))
             .await?;
@@ -482,6 +521,29 @@ impl CdpBrowser {
     }
 }
 
+/// A JS expression for the first visible element matching any of `selectors`, or `null`.
+/// Uses the same visibility rule as [`CdpBrowser::find_visible_selector`].
+fn first_visible_element_js(selectors: &[String]) -> Result<String, CdpError> {
+    let sel_json =
+        serde_json::to_string(selectors).map_err(|e| CdpError::Transport(e.to_string()))?;
+    Ok(format!(
+        r#"(() => {{
+            for (const sel of {sel_json}) {{
+                try {{
+                    for (const el of document.querySelectorAll(sel)) {{
+                        const r = el.getBoundingClientRect();
+                        const style = window.getComputedStyle(el);
+                        if (r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !el.disabled) {{
+                            return el;
+                        }}
+                    }}
+                }} catch (_) {{}}
+            }}
+            return null;
+        }})()"#
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +553,50 @@ mod tests {
         let ua = detect_desktop_user_agent(Path::new("/nonexistent/chrome"));
         assert!(ua.contains("Mozilla/5.0 (X11; Linux x86_64)"));
         assert!(ua.contains("Chrome/131.0.0.0"));
+    }
+
+    /// Drives the composer helpers against a local page, the way `submit_prompt` does.
+    #[tokio::test]
+    #[ignore = "requires a local Chrome/Chromium; run with --ignored"]
+    async fn select_all_then_insert_replaces_leftover_draft() {
+        let profile = tempfile::tempdir().unwrap();
+        let page = "data:text/html,<textarea id='ta'>old draft</textarea>\
+                    <div id='ce' contenteditable='true'><p>old draft</p></div>";
+        let mut browser = CdpBrowser::launch(ChromeLaunchOptions {
+            executable_path: find_chrome_binary("").expect("Chrome/Chromium not found"),
+            profile_dir: profile.path().to_path_buf(),
+            headless: true,
+            extra_env: HashMap::new(),
+            grant_mic_origin: None,
+            start_url: Some(page.to_string()),
+        })
+        .await
+        .expect("launch Chrome");
+        for sel in ["#ta", "#ce"] {
+            let sels = vec![sel.to_string()];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while browser.visible_text(&sels).await.unwrap().is_none() {
+                assert!(Instant::now() < deadline, "{sel} never became visible");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(
+                browser.visible_text(&sels).await.unwrap().unwrap().trim(),
+                "old draft"
+            );
+            assert!(browser.select_all_in(&sels).await.unwrap());
+            browser.insert_text("new prompt").await.unwrap();
+            assert_eq!(
+                browser.visible_text(&sels).await.unwrap().unwrap().trim(),
+                "new prompt",
+                "{sel}"
+            );
+        }
+        assert!(
+            !browser
+                .select_all_in(&["#missing".to_string()])
+                .await
+                .unwrap()
+        );
+        browser.close().await;
     }
 }

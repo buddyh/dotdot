@@ -576,9 +576,20 @@ impl AppConfig {
         resolve_secret(&self.bridge.auth_token_env, dotenv_path)
     }
 
-    /// The control API token, or `None` when the API is off.
+    /// The control API token, or `None` when the API is off. A token that looks like an
+    /// unexpanded shell command or a documented placeholder is refused, which keeps the
+    /// API off.
     pub fn resolve_api_token(&self, dotenv_path: Option<&Path>) -> Option<String> {
-        resolve_optional_secret(&self.bridge.api_token_env, dotenv_path)
+        let token = resolve_optional_secret(&self.bridge.api_token_env, dotenv_path)?;
+        if let Some(why) = unsafe_api_token_reason(&token) {
+            tracing::error!(
+                env = %self.bridge.api_token_env,
+                "Refusing the HTTP control API token: {why}; the API stays off. Generate a \
+                 new one with `openssl rand -hex 32` and write only its output to .env"
+            );
+            return None;
+        }
+        Some(token)
     }
 
     pub fn resolve_satellite_token(
@@ -680,6 +691,23 @@ pub fn resolve_secret(env_var: &str, dotenv_path: Option<&Path>) -> Result<Strin
     })
 }
 
+/// Example token values shown in the docs. Anyone who has read them knows them.
+const DOCUMENTED_API_TOKEN_PLACEHOLDERS: &[&str] = &["$(openssl rand -hex 32)"];
+
+/// Why `token` must not be used as the control API token, if it must not.
+///
+/// `.env` values are never run through a shell, so a pasted `$(...)` or backtick command
+/// is stored as literal, public text rather than a random secret.
+pub fn unsafe_api_token_reason(token: &str) -> Option<&'static str> {
+    if DOCUMENTED_API_TOKEN_PLACEHOLDERS.contains(&token) {
+        Some("it is the example value from the docs")
+    } else if token.contains("$(") || token.contains('`') {
+        Some("it contains an unexpanded shell command")
+    } else {
+        None
+    }
+}
+
 pub fn resolve_optional_secret(env_var: &str, dotenv_path: Option<&Path>) -> Option<String> {
     if env_var.trim().is_empty() {
         return None;
@@ -732,5 +760,32 @@ mod tests {
         std::fs::write(&env_path, "# comment\nexport DOTDOT_TEST_TOK=\"abc-123\"\n").unwrap();
         let val = resolve_secret("DOTDOT_TEST_TOK", Some(&env_path)).unwrap();
         assert_eq!(val, "abc-123");
+    }
+
+    #[test]
+    fn rejects_unexpanded_or_placeholder_api_tokens() {
+        let dir = tempdir().unwrap();
+        let env_path = dir.path().join(".env");
+        let mut cfg = AppConfig::default();
+        cfg.bridge.api_token_env = "DOTDOT_TEST_API_TOKEN_REJECT".to_string();
+        for line in [
+            "DOTDOT_TEST_API_TOKEN_REJECT=$(openssl rand -hex 32)",
+            "DOTDOT_TEST_API_TOKEN_REJECT=\"$(openssl rand -hex 32)\"",
+            "DOTDOT_TEST_API_TOKEN_REJECT=`openssl rand -hex 32`",
+            "DOTDOT_TEST_API_TOKEN_REJECT=abc$(whoami)",
+        ] {
+            std::fs::write(&env_path, format!("{line}\n")).unwrap();
+            assert_eq!(cfg.resolve_api_token(Some(&env_path)), None, "{line}");
+        }
+
+        std::fs::write(
+            &env_path,
+            "DOTDOT_TEST_API_TOKEN_REJECT=3f9c1e0b7a2d4c6e8f0a1b2c3d4e5f60\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_api_token(Some(&env_path)).as_deref(),
+            Some("3f9c1e0b7a2d4c6e8f0a1b2c3d4e5f60")
+        );
     }
 }

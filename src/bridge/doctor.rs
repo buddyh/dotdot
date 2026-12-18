@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use crate::backends::chatgpt_dot;
 use crate::cdp::find_chrome_binary;
-use crate::config::{AppConfig, BackendKind, resolve_optional_secret};
+use crate::config::{AppConfig, BackendKind, resolve_optional_secret, unsafe_api_token_reason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -168,11 +168,19 @@ pub async fn run_doctor(
         ),
     }
     let api_var = &config.bridge.api_token_env;
-    match config.resolve_api_token(dotenv_path) {
-        Some(_) => report.push(
+    let raw_api_token = resolve_optional_secret(api_var, dotenv_path);
+    match raw_api_token.as_deref().map(unsafe_api_token_reason) {
+        Some(None) => report.push(
             "api-token",
             CheckStatus::Ok,
             format!("{api_var}=SET{dotenv_note} (HTTP control API on)"),
+        ),
+        Some(Some(why)) => report.push(
+            "api-token",
+            CheckStatus::Fail,
+            format!(
+                "{api_var}=REJECTED{dotenv_note} ({why}; HTTP control API off, generate a new token)"
+            ),
         ),
         None => report.push(
             "api-token",
