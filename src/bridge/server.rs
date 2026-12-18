@@ -26,6 +26,8 @@ use crate::protocol::{
 
 const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
 const MIN_REPLY_SAMPLES: usize = DEFAULT_SAMPLE_RATE as usize * 120 / 1000;
+/// Uplink right after the opening ends can still be its echo.
+const OPENING_ECHO_GRACE: Duration = Duration::from_millis(350);
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
 const BACKEND_EVENT_CAPACITY: usize = 256;
 /// Satellites ping every 20s; a peer silent for three intervals is gone.
@@ -119,9 +121,14 @@ enum CallOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallPhase {
     Starting,
-    WaitingForSpeechStart { deadline: Instant },
+    WaitingForSpeechStart {
+        deadline: Instant,
+    },
     SpeakingOpening,
-    WaitingForUserReply { deadline: Instant },
+    WaitingForUserReply {
+        deadline: Instant,
+        listen_from: Instant,
+    },
     Live,
     Stopping,
 }
@@ -133,6 +140,8 @@ struct ActiveCall {
     conn_id: u64,
     backend: BackendKind,
     origin: CallOrigin,
+    /// A proactive call whose backend will speak an opening prompt.
+    opening: bool,
     phase: CallPhase,
     started_at: Instant,
     last_activity_at: Instant,
@@ -155,6 +164,7 @@ impl ActiveCall {
             conn_id,
             backend,
             origin,
+            opening: false,
             phase: CallPhase::Starting,
             started_at: now,
             last_activity_at: now,
@@ -169,8 +179,13 @@ impl ActiveCall {
         if self.phase == CallPhase::Starting {
             self.phase = match self.origin {
                 CallOrigin::Local => CallPhase::Live,
-                CallOrigin::Proactive => CallPhase::WaitingForSpeechStart {
+                CallOrigin::Proactive if self.opening => CallPhase::WaitingForSpeechStart {
                     deadline: now + reply_timeout(cfg),
+                },
+                // No opening to wait for; the person has one window to answer.
+                CallOrigin::Proactive => CallPhase::WaitingForUserReply {
+                    deadline: now + reply_timeout(cfg),
+                    listen_from: now,
                 },
             };
         }
@@ -193,6 +208,7 @@ impl ActiveCall {
             (CallPhase::SpeakingOpening, SessionState::Listening) => {
                 CallPhase::WaitingForUserReply {
                     deadline: now + reply_timeout(cfg),
+                    listen_from: now + OPENING_ECHO_GRACE,
                 }
             }
             (phase, _) => phase,
@@ -204,18 +220,24 @@ impl ActiveCall {
             self.reply_samples = 0;
             return;
         }
-        self.last_activity_at = now;
         match self.phase {
-            // The satellite mic can hear the assistant's own opening, so audio
-            // while it speaks never counts as the person answering.
-            CallPhase::SpeakingOpening => self.reply_samples = 0,
-            CallPhase::WaitingForSpeechStart { .. } | CallPhase::WaitingForUserReply { .. } => {
+            // The satellite mic can hear the assistant's own opening (and room
+            // noise before it starts), so that audio never counts as the
+            // person answering or as activity.
+            CallPhase::WaitingForSpeechStart { .. } | CallPhase::SpeakingOpening => {
+                self.reply_samples = 0;
+            }
+            CallPhase::WaitingForUserReply { listen_from, .. } if now < listen_from => {
+                self.reply_samples = 0;
+            }
+            CallPhase::WaitingForUserReply { .. } => {
                 self.reply_samples += speech_samples;
                 if self.reply_samples >= MIN_REPLY_SAMPLES {
+                    self.last_activity_at = now;
                     self.phase = CallPhase::Live;
                 }
             }
-            _ => {}
+            _ => self.last_activity_at = now,
         }
     }
 
@@ -230,11 +252,19 @@ impl ActiveCall {
             CallPhase::WaitingForSpeechStart { deadline } if now >= deadline => {
                 self.phase = CallPhase::WaitingForUserReply {
                     deadline: now + reply_timeout(cfg),
+                    listen_from: now,
                 };
                 None
             }
-            CallPhase::WaitingForUserReply { deadline } if now >= deadline => {
+            CallPhase::WaitingForUserReply { deadline, .. } if now >= deadline => {
                 Some("proactive_no_reply")
+            }
+            // Downlink audio and Speaking keep a real opening alive.
+            CallPhase::SpeakingOpening
+                if now.saturating_duration_since(self.last_activity_at)
+                    >= Duration::from_secs(cfg.idle_timeout_sec) =>
+            {
+                Some("opening_stalled")
             }
             CallPhase::Live
                 if now.saturating_duration_since(self.last_activity_at)
@@ -334,14 +364,16 @@ impl Bridge {
             let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
             let (ack_tx, ack_rx) = oneshot::channel();
             device.pending_ack = Some((call_id, ack_tx));
-            *call = Some(ActiveCall::new(
+            let mut reserved = ActiveCall::new(
                 call_id,
                 device_id.to_string(),
                 device.conn_id,
                 kind,
                 CallOrigin::Proactive,
                 Instant::now(),
-            ));
+            );
+            reserved.opening = prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+            *call = Some(reserved);
             (call_id, device.conn_id, ack_rx)
         };
         let sent = self.send_control(
@@ -1667,12 +1699,15 @@ mod tests {
         let cfg = BridgeConfig::default();
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let started = || {
+        let ms = |millis: u64| t0 + Duration::from_millis(millis);
+        let begin = |opening: bool| {
             let mut call =
                 ActiveCall::new(1, "echo".into(), 1, cfg.backend, CallOrigin::Proactive, t0);
+            call.opening = opening;
             call.on_started(t0, &cfg);
             call
         };
+        let started = || begin(true);
 
         let mut no_speech = started();
         assert_eq!(no_speech.tick(at(14), &cfg), None);
@@ -1680,14 +1715,51 @@ mod tests {
         assert_eq!(no_speech.tick(at(29), &cfg), None);
         assert_eq!(no_speech.tick(at(30), &cfg), Some("proactive_no_reply"));
 
+        // Room noise before the opening starts is not an answer.
+        let mut noise_before_opening = started();
+        for _ in 0..50 {
+            noise_before_opening.on_owner_audio(at(3), 320);
+        }
+        assert!(matches!(
+            noise_before_opening.phase,
+            CallPhase::WaitingForSpeechStart { .. }
+        ));
+
+        // Without a prompt there is no opening to wait for: one window only.
+        let mut promptless = begin(false);
+        assert_eq!(promptless.tick(at(14), &cfg), None);
+        assert_eq!(promptless.tick(at(15), &cfg), Some("proactive_no_reply"));
+        let mut promptless_reply = begin(false);
+        for _ in 0..6 {
+            promptless_reply.on_owner_audio(at(3), 320);
+        }
+        assert_eq!(promptless_reply.phase, CallPhase::Live);
+
         let mut silent_after_opening = started();
         silent_after_opening.on_backend_state(SessionState::Speaking, at(2), &cfg);
+        silent_after_opening.on_backend_state(SessionState::Speaking, at(50), &cfg);
         assert_eq!(silent_after_opening.tick(at(60), &cfg), None);
         silent_after_opening.on_backend_state(SessionState::Listening, at(60), &cfg);
         assert_eq!(silent_after_opening.tick(at(74), &cfg), None);
         assert_eq!(
             silent_after_opening.tick(at(75), &cfg),
             Some("proactive_no_reply")
+        );
+
+        // An opening that stops producing audio ends after the idle timeout,
+        // and uplink noise does not keep it alive.
+        let mut stalled_opening = started();
+        stalled_opening.on_backend_state(SessionState::Speaking, at(2), &cfg);
+        for second in 3..(2 + cfg.idle_timeout_sec) {
+            stalled_opening.on_owner_audio(at(second), 320);
+        }
+        assert_eq!(
+            stalled_opening.tick(at(1 + cfg.idle_timeout_sec), &cfg),
+            None
+        );
+        assert_eq!(
+            stalled_opening.tick(at(2 + cfg.idle_timeout_sec), &cfg),
+            Some("opening_stalled")
         );
 
         let mut replied = started();
@@ -1702,6 +1774,22 @@ mod tests {
             replied.tick(at(10 + cfg.idle_timeout_sec), &cfg),
             Some("idle_timeout")
         );
+
+        // The opening's tail echo right after Listening is ignored.
+        let mut tail_echo = started();
+        tail_echo.on_backend_state(SessionState::Speaking, at(2), &cfg);
+        tail_echo.on_backend_state(SessionState::Listening, at(5), &cfg);
+        for _ in 0..50 {
+            tail_echo.on_owner_audio(ms(5_300), 320);
+        }
+        assert!(matches!(
+            tail_echo.phase,
+            CallPhase::WaitingForUserReply { .. }
+        ));
+        for _ in 0..6 {
+            tail_echo.on_owner_audio(ms(5_400), 320);
+        }
+        assert_eq!(tail_echo.phase, CallPhase::Live);
 
         let mut transients = started();
         transients.on_backend_state(SessionState::Speaking, at(2), &cfg);
@@ -1725,13 +1813,53 @@ mod tests {
 
         let mut speaking_before_live =
             ActiveCall::new(2, "echo".into(), 1, cfg.backend, CallOrigin::Proactive, t0);
+        speaking_before_live.opening = true;
         speaking_before_live.on_backend_state(SessionState::Speaking, t0, &cfg);
         speaking_before_live.on_started(at(1), &cfg);
         assert_eq!(speaking_before_live.phase, CallPhase::SpeakingOpening);
         assert_eq!(
-            speaking_before_live.tick(at(1 + cfg.max_call_duration_sec), &cfg),
-            Some("max_call_duration")
+            speaking_before_live.tick(at(1 + cfg.idle_timeout_sec), &cfg),
+            Some("opening_stalled")
         );
+    }
+
+    #[tokio::test]
+    async fn watchdog_timeout_stops_the_call_and_sends_idle() {
+        let mut config = AppConfig::default();
+        config.bridge.proactive_reply_timeout_sec = 1;
+        let backend = Arc::new(FakeBackend {
+            silent_stop: true,
+            ..FakeBackend::default()
+        });
+        let bridge = TestBridge::serve(
+            BridgeServer::new(config, TOKEN.to_string(), backend)
+                .with_api_token(Some(API_TOKEN.to_string())),
+        )
+        .await;
+        let mut b = bridge.connect("echo-b", true, false).await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        answer_proactive_start(&mut b).await;
+        assert_eq!(request.await.unwrap().0, 200);
+        expect_state(&mut b, SessionState::Connecting).await;
+        expect_state(&mut b, SessionState::Listening).await;
+        // One reply window plus up to one watchdog tick.
+        let idle = tokio::time::timeout(Duration::from_secs(5), b.next())
+            .await
+            .expect("watchdog must end the call")
+            .unwrap()
+            .unwrap();
+        let Message::Text(idle) = idle else {
+            panic!("expected Idle, got {idle:?}");
+        };
+        match ControlMessage::from_json(&idle).unwrap() {
+            ControlMessage::State { state, reason } => {
+                assert_eq!(state, SessionState::Idle);
+                assert_eq!(reason.as_deref(), Some("proactive_no_reply"));
+            }
+            other => panic!("expected Idle, got {other:?}"),
+        }
+        assert_eq!(in_call(&bridge.get_devices().await, "echo-b"), Some(false));
+        bridge.shutdown().await;
     }
 
     #[tokio::test]
