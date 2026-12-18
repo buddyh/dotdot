@@ -189,6 +189,78 @@ impl BrowserCallBackend {
     }
 }
 
+/// Consecutive polls with the active-call controls gone before the call is treated as
+/// ended, even when the start-call button never shows up (login, error or blank page).
+const MISSING_ACTIVE_POLLS_TO_END: u8 = 3;
+/// Consecutive polls showing the idle page (no active controls, start button visible).
+const IDLE_POLLS_TO_END: u8 = 2;
+
+/// One poll of the call page by the remote hang-up monitor.
+#[derive(Debug, Clone, Copy)]
+enum CallPoll {
+    /// Chrome exited or was never attached.
+    BrowserGone,
+    Page {
+        /// The page landed on the site's login flow.
+        auth_redirect: bool,
+        /// Whether active-call controls are visible; `None` when the CDP query failed.
+        active: Option<bool>,
+        /// Whether the start-call button is visible.
+        idle: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HangupReason {
+    BrowserGone,
+    AuthRedirect,
+    Idle,
+    ControlsMissing,
+}
+
+/// Decides when a call ended on the far side, from successive [`CallPoll`]s.
+#[derive(Debug, Default)]
+struct HangupDetector {
+    missing: u8,
+    idle: u8,
+}
+
+impl HangupDetector {
+    fn observe(&mut self, poll: CallPoll) -> Option<HangupReason> {
+        let (auth_redirect, active, idle) = match poll {
+            CallPoll::BrowserGone => return Some(HangupReason::BrowserGone),
+            CallPoll::Page {
+                auth_redirect,
+                active,
+                idle,
+            } => (auth_redirect, active, idle),
+        };
+        if auth_redirect {
+            return Some(HangupReason::AuthRedirect);
+        }
+        match active {
+            // A failed CDP query says nothing either way; wait for the next poll.
+            None => None,
+            Some(true) => {
+                self.missing = 0;
+                self.idle = 0;
+                None
+            }
+            Some(false) => {
+                self.missing = self.missing.saturating_add(1);
+                self.idle = if idle { self.idle.saturating_add(1) } else { 0 };
+                if self.idle >= IDLE_POLLS_TO_END {
+                    Some(HangupReason::Idle)
+                } else if self.missing >= MISSING_ACTIVE_POLLS_TO_END {
+                    Some(HangupReason::ControlsMissing)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 impl VoiceBackend for BrowserCallBackend {
     fn name(&self) -> &'static str {
         self.spec.backend_name
@@ -372,6 +444,7 @@ impl VoiceBackend for BrowserCallBackend {
             let monitor_flag = Arc::clone(&self.call_active_flag);
             let active_sels = self.spec.selectors.active_call.clone();
             let idle_sels = self.spec.selectors.call_button.clone();
+            let is_auth_redirect = self.spec.is_auth_redirect;
             let backend_name = self.spec.backend_name;
             let display_name = self.spec.display_name;
             inner.monitor_task = Some(tokio::spawn(async move {
@@ -379,7 +452,7 @@ impl VoiceBackend for BrowserCallBackend {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut saw_idle = false;
+                let mut detector = HangupDetector::default();
                 loop {
                     ticker.tick().await;
                     if !monitor_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -389,22 +462,34 @@ impl VoiceBackend for BrowserCallBackend {
                     if !inner.call_active {
                         break;
                     }
-                    if let Some(browser) = inner.browser.as_mut()
+                    let poll = if let Some(browser) = inner.browser.as_mut()
                         && browser.is_alive()
                     {
+                        let auth_redirect = matches!(
+                            browser.current_url().await,
+                            Ok(url) if is_auth_redirect(&url)
+                        );
+                        let active = browser
+                            .find_visible_selector(&active_sels)
+                            .await
+                            .map(|hit| hit.is_some())
+                            .ok();
                         let idle =
-                            matches!(browser.find_visible_selector(&active_sels).await, Ok(None))
-                                && matches!(
-                                    browser.find_visible_selector(&idle_sels).await,
-                                    Ok(Some(_))
-                                );
-                        if !idle || !saw_idle {
-                            saw_idle = idle;
-                            continue;
+                            matches!(browser.find_visible_selector(&idle_sels).await, Ok(Some(_)));
+                        CallPoll::Page {
+                            auth_redirect,
+                            active,
+                            idle,
                         }
-                    }
+                    } else {
+                        CallPoll::BrowserGone
+                    };
+                    let Some(why) = detector.observe(poll) else {
+                        continue;
+                    };
                     info!(
                         backend = backend_name,
+                        reason = ?why,
                         "{display_name} call ended remotely; transitioning to idle"
                     );
                     monitor_flag.store(false, std::sync::atomic::Ordering::Release);
@@ -660,4 +745,70 @@ pub async fn probe_browser_selectors(
 
     browser.close().await;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(active: Option<bool>, idle: bool) -> CallPoll {
+        CallPoll::Page {
+            auth_redirect: false,
+            active,
+            idle,
+        }
+    }
+
+    #[test]
+    fn transient_missing_controls_do_not_end_call() {
+        let mut d = HangupDetector::default();
+        for _ in 0..5 {
+            assert_eq!(d.observe(page(Some(false), false)), None);
+            assert_eq!(d.observe(page(Some(false), true)), None);
+            assert_eq!(d.observe(page(Some(true), false)), None);
+        }
+        // CDP errors neither end the call nor count toward the fallback.
+        for _ in 0..10 {
+            assert_eq!(d.observe(page(None, false)), None);
+        }
+    }
+
+    #[test]
+    fn idle_page_ends_call_after_two_polls() {
+        let mut d = HangupDetector::default();
+        assert_eq!(d.observe(page(Some(false), true)), None);
+        assert_eq!(d.observe(page(Some(false), true)), Some(HangupReason::Idle));
+    }
+
+    #[test]
+    fn persistent_missing_controls_end_call_without_start_button() {
+        // e.g. an error or blank page after hang-up, with Chrome still alive.
+        let mut d = HangupDetector::default();
+        assert_eq!(d.observe(page(Some(false), false)), None);
+        assert_eq!(d.observe(page(Some(false), false)), None);
+        assert_eq!(
+            d.observe(page(Some(false), false)),
+            Some(HangupReason::ControlsMissing)
+        );
+    }
+
+    #[test]
+    fn auth_redirect_ends_call_immediately() {
+        let mut d = HangupDetector::default();
+        let poll = CallPoll::Page {
+            auth_redirect: true,
+            active: Some(false),
+            idle: false,
+        };
+        assert_eq!(d.observe(poll), Some(HangupReason::AuthRedirect));
+    }
+
+    #[test]
+    fn browser_exit_ends_call() {
+        let mut d = HangupDetector::default();
+        assert_eq!(
+            d.observe(CallPoll::BrowserGone),
+            Some(HangupReason::BrowserGone)
+        );
+    }
 }
