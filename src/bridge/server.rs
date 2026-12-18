@@ -28,6 +28,8 @@ const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
 const MIN_REPLY_SAMPLES: usize = DEFAULT_SAMPLE_RATE as usize * 120 / 1000;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
 const BACKEND_EVENT_CAPACITY: usize = 256;
+/// Satellites ping every 20s; a peer silent for three intervals is gone.
+const SATELLITE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Constant-time check of `Authorization: Bearer <token>`. Never logs token bytes.
 pub fn verify_bearer_header(header_value: Option<&str>, expected_token: &str) -> bool {
@@ -260,6 +262,7 @@ pub(crate) struct Bridge {
     idle_sent_call: AtomicU64,
     next_conn_id: AtomicU64,
     next_call_id: AtomicU64,
+    read_timeout: Duration,
 }
 
 impl Bridge {
@@ -897,9 +900,13 @@ impl Bridge {
                     info!(%peer_addr, conn_id, "Closing satellite session");
                     break;
                 }
-                next = ws_read.next() => match next {
-                    Some(incoming) => incoming,
-                    None => break,
+                next = tokio::time::timeout(self.read_timeout, ws_read.next()) => match next {
+                    Ok(Some(incoming)) => incoming,
+                    Ok(None) => break,
+                    Err(_) => {
+                        warn!(%peer_addr, conn_id, "Satellite went silent; disconnecting");
+                        break;
+                    }
                 },
             };
 
@@ -947,8 +954,10 @@ impl Bridge {
                             session_state: SessionState::Idle,
                             audio_format: self.audio_format(),
                         };
-                        if let Ok(json) = welcome.to_json() {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                        if let Ok(json) = welcome.to_json()
+                            && !queue_reply(&out_tx, conn_id, Message::Text(json.into()))
+                        {
+                            break;
                         }
                     }
                     Ok(ControlMessage::Trigger {
@@ -995,8 +1004,10 @@ impl Bridge {
                         }
                     }
                     Ok(ControlMessage::Ping { ts }) => {
-                        if let Ok(json) = (ControlMessage::Pong { ts }).to_json() {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                        if let Ok(json) = (ControlMessage::Pong { ts }).to_json()
+                            && !queue_reply(&out_tx, conn_id, Message::Text(json.into()))
+                        {
+                            break;
                         }
                     }
                     Ok(other) => {
@@ -1013,8 +1024,9 @@ impl Bridge {
                             message: err.to_string(),
                         })
                         .to_json()
+                            && !queue_reply(&out_tx, conn_id, Message::Text(json.into()))
                         {
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            break;
                         }
                     }
                 },
@@ -1049,7 +1061,9 @@ impl Bridge {
                     }
                 },
                 Ok(Message::Ping(payload)) => {
-                    let _ = out_tx.send(Message::Pong(payload)).await;
+                    if !queue_reply(&out_tx, conn_id, Message::Pong(payload)) {
+                        break;
+                    }
                 }
                 Ok(Message::Close(_)) => {
                     info!(%peer_addr, conn_id, "Satellite sent WebSocket close");
@@ -1074,11 +1088,21 @@ impl Bridge {
     }
 }
 
+/// Queue a reply without waiting; a satellite that stopped reading is dropped.
+fn queue_reply(out_tx: &mpsc::Sender<Message>, conn_id: u64, msg: Message) -> bool {
+    if out_tx.try_send(msg).is_ok() {
+        return true;
+    }
+    warn!(conn_id, "Satellite is not reading replies; disconnecting");
+    false
+}
+
 pub struct BridgeServer {
     config: AppConfig,
     token: String,
     api_token: Option<String>,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
+    read_timeout: Duration,
 }
 
 impl BridgeServer {
@@ -1090,6 +1114,7 @@ impl BridgeServer {
             token,
             api_token: None,
             backends,
+            read_timeout: SATELLITE_READ_TIMEOUT,
         }
     }
 
@@ -1103,7 +1128,14 @@ impl BridgeServer {
             token,
             api_token: None,
             backends,
+            read_timeout: SATELLITE_READ_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_read_timeout(mut self, read_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
+        self
     }
 
     /// Enable the HTTP control API with its own token. Without one, `/api` is off.
@@ -1191,6 +1223,7 @@ impl BridgeServer {
             idle_sent_call: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
             next_call_id: AtomicU64::new(1),
+            read_timeout: self.read_timeout,
         });
 
         let mut event_tasks = Vec::new();
@@ -1890,6 +1923,57 @@ mod tests {
         assert_eq!(bridge.stop_call().await["status"], "stopped");
         expect_state(&mut ws, SessionState::Idle).await;
         expect_silent(&mut ws).await;
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn satellite_that_stops_reading_is_disconnected() {
+        let bridge = TestBridge::start(Arc::new(FakeBackend::default())).await;
+        let mut ws = bridge.connect("stalled", true, false).await;
+        // Never read; every Ping queues a Pong until the outbound queue fills.
+        let spam = tokio::spawn(async move {
+            let ping = ControlMessage::Ping { ts: 1.0 }.to_json().unwrap();
+            while ws.send(Message::Text(ping.clone().into())).await.is_ok() {}
+        });
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if in_call(&bridge.get_devices().await, "stalled").is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        spam.abort();
+        assert!(gone.is_ok(), "a stalled satellite must be unregistered");
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn silent_satellite_is_unregistered() {
+        let bridge = TestBridge::serve(
+            BridgeServer::new(
+                AppConfig::default(),
+                TOKEN.to_string(),
+                Arc::new(FakeBackend::default()),
+            )
+            .with_api_token(Some(API_TOKEN.to_string()))
+            .with_read_timeout(Duration::from_millis(300)),
+        )
+        .await;
+        let mut ws = bridge.connect("quiet", true, false).await;
+        assert_eq!(in_call(&bridge.get_devices().await, "quiet"), Some(false));
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the bridge must close a silent socket");
+        assert_eq!(in_call(&bridge.get_devices().await, "quiet"), None);
         bridge.shutdown().await;
     }
 
