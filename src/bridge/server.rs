@@ -265,6 +265,10 @@ impl Bridge {
         &self.token
     }
 
+    pub(crate) fn mcp_enabled(&self) -> bool {
+        self.config.bridge.enable_mcp
+    }
+
     pub(crate) fn api_token(&self) -> Option<&str> {
         self.api_token.as_deref()
     }

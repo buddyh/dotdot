@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::{debug, warn};
 
+use crate::bridge::mcp;
 use crate::bridge::server::{Bridge, ProactiveCallError, verify_bearer_header};
 
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -44,13 +45,17 @@ pub(crate) async fn serve_connection(
 }
 
 async fn route(req: Request<Incoming>, peer_addr: SocketAddr, bridge: Arc<Bridge>) -> HttpResponse {
+    if req.uri().path() == "/mcp" && !bridge.mcp_enabled() {
+        return not_found();
+    }
     let auth = req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let path = req.uri().path();
-    let is_api = path == "/api" || path.starts_with("/api/");
-    // The control API has its own token so a satellite's token cannot start calls.
+    let is_mcp = path == "/mcp";
+    let is_api = is_mcp || path == "/api" || path.starts_with("/api/");
+    // The control API and MCP have their own token so a satellite's token cannot start calls.
     let expected = if is_api {
         match bridge.api_token() {
             Some(token) => token,
@@ -70,6 +75,9 @@ async fn route(req: Request<Incoming>, peer_addr: SocketAddr, bridge: Arc<Bridge
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
     }
 
+    if is_mcp {
+        return mcp_endpoint(req, &bridge).await;
+    }
     if is_api {
         return api(req, &bridge).await;
     }
@@ -90,26 +98,54 @@ async fn api(req: Request<Incoming>, bridge: &Bridge) -> HttpResponse {
             };
             json_response(StatusCode::OK, json!({ "status": status }))
         }
-        _ => error_response(StatusCode::NOT_FOUND, "not_found", "unknown endpoint"),
+        _ => not_found(),
+    }
+}
+
+async fn mcp_endpoint(req: Request<Incoming>, bridge: &Bridge) -> HttpResponse {
+    if req.method() != Method::POST {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(ALLOW, "POST")
+            .body(Full::default())
+            .expect("valid 405 response");
+    }
+    let body = match read_body(req).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    match mcp::handle_request(&body, bridge).await {
+        Some(reply) => json_response(StatusCode::OK, reply),
+        None => Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(Full::default())
+            .expect("valid 202 response"),
+    }
+}
+
+async fn read_body(req: Request<Incoming>) -> Result<Bytes, HttpResponse> {
+    match Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) if err.is::<LengthLimitError>() => Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            &format!("request body exceeds {MAX_HTTP_BODY_BYTES} bytes"),
+        )),
+        Err(err) => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &err.to_string(),
+        )),
     }
 }
 
 async fn start_call(req: Request<Incoming>, bridge: &Bridge) -> HttpResponse {
-    let body = match Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES)
-        .collect()
-        .await
-    {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) if err.is::<LengthLimitError>() => {
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "payload_too_large",
-                &format!("request body exceeds {MAX_HTTP_BODY_BYTES} bytes"),
-            );
-        }
-        Err(err) => {
-            return error_response(StatusCode::BAD_REQUEST, "invalid_request", &err.to_string());
-        }
+    let body = match read_body(req).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
     };
     let request: StartCallRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
@@ -186,6 +222,10 @@ fn json_response(status: StatusCode, body: Value) -> HttpResponse {
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .expect("valid JSON response")
+}
+
+fn not_found() -> HttpResponse {
+    error_response(StatusCode::NOT_FOUND, "not_found", "unknown endpoint")
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str) -> HttpResponse {
