@@ -200,16 +200,17 @@ impl ActiveCall {
             return;
         }
         self.last_activity_at = now;
-        if matches!(
-            self.phase,
-            CallPhase::WaitingForSpeechStart { .. }
-                | CallPhase::SpeakingOpening
-                | CallPhase::WaitingForUserReply { .. }
-        ) {
-            self.reply_samples += speech_samples;
-            if self.reply_samples >= MIN_REPLY_SAMPLES {
-                self.phase = CallPhase::Live;
+        match self.phase {
+            // The satellite mic can hear the assistant's own opening, so audio
+            // while it speaks never counts as the person answering.
+            CallPhase::SpeakingOpening => self.reply_samples = 0,
+            CallPhase::WaitingForSpeechStart { .. } | CallPhase::WaitingForUserReply { .. } => {
+                self.reply_samples += speech_samples;
+                if self.reply_samples >= MIN_REPLY_SAMPLES {
+                    self.phase = CallPhase::Live;
+                }
             }
+            _ => {}
         }
     }
 
@@ -1554,6 +1555,15 @@ mod tests {
             transients.on_owner_audio(at(second), 0);
         }
         assert_eq!(transients.tick(at(20), &cfg), Some("proactive_no_reply"));
+
+        let mut opening_echo = started();
+        opening_echo.on_backend_state(SessionState::Speaking, at(2), &cfg);
+        for _ in 0..50 {
+            opening_echo.on_owner_audio(at(3), 320);
+        }
+        assert_eq!(opening_echo.phase, CallPhase::SpeakingOpening);
+        opening_echo.on_backend_state(SessionState::Listening, at(5), &cfg);
+        assert_eq!(opening_echo.tick(at(20), &cfg), Some("proactive_no_reply"));
 
         let mut speaking_before_live =
             ActiveCall::new(2, "echo".into(), 1, cfg.backend, CallOrigin::Proactive, t0);
