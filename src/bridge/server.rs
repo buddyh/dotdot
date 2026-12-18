@@ -13,6 +13,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -29,6 +30,8 @@ const ACTIVITY_RMS_THRESHOLD: f64 = 150.0;
 const MIN_REPLY_SAMPLES: usize = DEFAULT_SAMPLE_RATE as usize * 120 / 1000;
 const CLIENT_OUTBOUND_CAPACITY: usize = 256;
 const BACKEND_EVENT_CAPACITY: usize = 256;
+/// Longer than the Muse backend's four-second hang-up deadline.
+const TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Constant-time check of `Authorization: Bearer <token>`. Never logs token bytes.
 pub fn verify_bearer_header(header_value: Option<&str>, expected_token: &str) -> bool {
@@ -260,6 +263,9 @@ pub(crate) struct Bridge {
     next_conn_id: AtomicU64,
     next_call_id: AtomicU64,
     http_limits: HttpLimits,
+    /// Connection, request, and satellite tasks. `None` once shut down.
+    tasks: StdMutex<Option<JoinSet<()>>>,
+    shutting_down: watch::Sender<bool>,
 }
 
 impl Bridge {
@@ -273,6 +279,43 @@ impl Bridge {
 
     pub(crate) fn http_limits(&self) -> HttpLimits {
         self.http_limits
+    }
+
+    /// Spawns a task that bridge shutdown waits for. After shutdown, drops `task`.
+    pub(crate) fn spawn_tracked(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(tasks) = tasks.as_mut() {
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(task);
+        }
+    }
+
+    /// Resolves once the bridge starts shutting down.
+    pub(crate) async fn shutting_down(&self) {
+        let mut rx = self.shutting_down.subscribe();
+        let _ = rx.wait_for(|down| *down).await;
+    }
+
+    /// Ends connections and satellite sessions, then waits for tracked tasks.
+    /// Request and trigger tasks finish rather than being cut off mid backend
+    /// call; whatever is still running after the grace period is aborted.
+    async fn shutdown_tasks(&self) {
+        let tasks = self.tasks.lock().unwrap().take();
+        self.shutting_down.send_replace(true);
+        let Some(mut tasks) = tasks else {
+            return;
+        };
+        let drain = async { while tasks.join_next().await.is_some() {} };
+        if tokio::time::timeout(TASK_SHUTDOWN_GRACE, drain)
+            .await
+            .is_err()
+        {
+            warn!(
+                remaining = tasks.len(),
+                "Aborting tasks still running after shutdown grace period"
+            );
+            tasks.shutdown().await;
+        }
     }
 
     fn audio_format(&self) -> AudioFormat {
@@ -880,6 +923,10 @@ impl Bridge {
                     info!(%peer_addr, conn_id, "Closing satellite session");
                     break;
                 }
+                _ = self.shutting_down() => {
+                    info!(%peer_addr, conn_id, "Closing satellite session; bridge is stopping");
+                    break;
+                }
                 next = ws_read.next() => match next {
                     Some(incoming) => incoming,
                     None => break,
@@ -945,7 +992,7 @@ impl Bridge {
                         };
                         let source_label = format!("{source:?}").to_ascii_lowercase();
                         let bridge = Arc::clone(&self);
-                        tokio::spawn(async move {
+                        self.spawn_tracked(async move {
                             bridge
                                 .handle_trigger(
                                     &trigger_device_id,
@@ -1183,6 +1230,8 @@ impl BridgeServer {
             next_conn_id: AtomicU64::new(1),
             next_call_id: AtomicU64::new(1),
             http_limits: self.http_limits,
+            tasks: StdMutex::new(Some(JoinSet::new())),
+            shutting_down: watch::channel(false).0,
         });
         let connection_slots = Arc::new(Semaphore::new(self.http_limits.max_connections));
 
@@ -1212,7 +1261,7 @@ impl BridgeServer {
                                 warn!(%peer_addr, "Dropping connection; too many open HTTP connections");
                                 continue;
                             };
-                            tokio::spawn(super::http::serve_connection(stream, peer_addr, Arc::clone(&bridge), permit));
+                            bridge.spawn_tracked(super::http::serve_connection(stream, peer_addr, Arc::clone(&bridge), permit));
                         }
                         Err(err) => {
                             warn!(%err, "TCP accept error");
@@ -1222,7 +1271,9 @@ impl BridgeServer {
             }
         }
 
+        drop(listener);
         watchdog_task.abort();
+        bridge.shutdown_tasks().await;
         bridge.stop_active_call("bridge_shutdown").await;
         bridge.devices.lock().unwrap().clear();
         for backend in bridge.backends.values() {
@@ -1853,6 +1904,77 @@ mod tests {
         ));
 
         bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_open_connections() {
+        let bridge = TestBridge::start(Arc::new(FakeBackend::default())).await;
+        let mut ws = bridge.connect("echo", false, false).await;
+        let mut idle_http = TcpStream::connect(bridge.addr).await.unwrap();
+
+        bridge.shutdown().await;
+
+        read_until_closed(&mut idle_http).await;
+        // A satellite session must not outlive the bridge that served it.
+        let _ = ws
+            .send(Message::Text(
+                ControlMessage::Ping { ts: 1.0 }.to_json().unwrap().into(),
+            ))
+            .await;
+        let deadline = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("satellite socket stayed open after shutdown"),
+                next = ws.next() => match next {
+                    Some(Ok(Message::Text(raw))) => {
+                        panic!("bridge answered after shutdown: {raw}");
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) | None => break,
+                },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_lets_an_in_progress_stop_finish() {
+        let backend = Arc::new(FakeBackend {
+            gate_stop: true,
+            ..FakeBackend::default()
+        });
+        let bridge = TestBridge::start(Arc::clone(&backend)).await;
+        let mut ws = bridge.connect("echo", true, false).await;
+        send(
+            &mut ws,
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        expect_state(&mut ws, SessionState::Connecting).await;
+        expect_state(&mut ws, SessionState::Listening).await;
+        assert!(backend.call_active.load(AtomicOrdering::SeqCst));
+
+        let stop = bridge
+            .http
+            .post(bridge.url("/api/calls/stop"))
+            .bearer_auth(API_TOKEN)
+            .send();
+        let stop = tokio::spawn(stop);
+        backend.stop_entered.notified().await;
+        let shutdown = tokio::spawn(bridge.shutdown());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.stop_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown hung")
+            .unwrap();
+        let resp = stop.await.unwrap().expect("stop request was cut off");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "stopped");
     }
 
     #[tokio::test]

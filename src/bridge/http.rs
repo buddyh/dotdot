@@ -11,7 +11,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -59,15 +59,32 @@ pub(crate) async fn serve_connection(
     _permit: OwnedSemaphorePermit,
 ) {
     let header_read_timeout = bridge.http_limits().header_read_timeout;
-    let service = service_fn(move |req| tokio::spawn(route(req, peer_addr, Arc::clone(&bridge))));
+    let shutdown_bridge = Arc::clone(&bridge);
+    let service = service_fn(move |req| {
+        // Route on a tracked task so bridge shutdown waits for it.
+        let (tx, rx) = oneshot::channel();
+        let route_bridge = Arc::clone(&bridge);
+        bridge.spawn_tracked(async move {
+            let _ = tx.send(route(req, peer_addr, route_bridge).await);
+        });
+        rx
+    });
     // The header timeout stops once a WebSocket upgrade hands the socket off.
-    if let Err(err) = hyper::server::conn::http1::Builder::new()
+    let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout)
         .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await
-    {
+        .with_upgrades();
+    let mut connection = std::pin::pin!(connection);
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        _ = shutdown_bridge.shutting_down() => {
+            // Answer a request already in flight, then close.
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    if let Err(err) = result {
         debug!(%peer_addr, %err, "HTTP connection ended with error");
     }
 }
@@ -200,7 +217,8 @@ fn upgrade_websocket(
         );
     };
     let on_upgrade = hyper::upgrade::on(&mut req);
-    tokio::spawn(async move {
+    let session_bridge = Arc::clone(&bridge);
+    session_bridge.spawn_tracked(async move {
         match on_upgrade.await {
             Ok(upgraded) => {
                 let ws =
