@@ -292,12 +292,16 @@ impl SatelliteDaemon {
                     }
                 }
                 Some(()) = button_rx.recv() => {
+                    let now = Instant::now();
                     let in_call = session_state.is_active() || local_call_started_at.is_some();
-                    let action = button_action(in_call);
+                    let action = button_action(in_call, local_trigger_armed_until, now);
                     info!(?action, "Action button pressed; sending trigger");
-                    if !in_call {
-                        local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
-                    }
+                    local_trigger_armed_until = match action {
+                        TriggerAction::Start => Some(now + LOCAL_TRIGGER_ARM_WINDOW),
+                        // Cancelling a pending start must keep a late Connecting
+                        // from opening the mic.
+                        _ => None,
+                    };
                     let msg = ControlMessage::Trigger {
                         action,
                         source: TriggerSource::Button,
@@ -500,9 +504,11 @@ async fn answer_proactive_start(
 }
 
 /// Say what the button means from this Dot's side. A Toggle could start a new
-/// call if it reached the bridge just after another stop ended this one.
-fn button_action(in_call: bool) -> TriggerAction {
-    if in_call {
+/// call if it reached the bridge just after another stop ended this one. A
+/// start still waiting for the bridge counts as a call, so a second press
+/// cancels it.
+fn button_action(in_call: bool, armed_until: Option<Instant>, now: Instant) -> TriggerAction {
+    if in_call || armed_until.is_some_and(|until| now <= until) {
         TriggerAction::Stop
     } else {
         TriggerAction::Start
@@ -1082,8 +1088,13 @@ mod tests {
 
     #[test]
     fn button_sends_an_explicit_start_or_stop() {
-        assert_eq!(button_action(true), TriggerAction::Stop);
-        assert_eq!(button_action(false), TriggerAction::Start);
+        let now = Instant::now();
+        let pending = Some(now + LOCAL_TRIGGER_ARM_WINDOW);
+        let expired = Some(now - Duration::from_secs(1));
+        assert_eq!(button_action(true, None, now), TriggerAction::Stop);
+        assert_eq!(button_action(false, None, now), TriggerAction::Start);
+        assert_eq!(button_action(false, pending, now), TriggerAction::Stop);
+        assert_eq!(button_action(false, expired, now), TriggerAction::Start);
     }
 
     #[test]
