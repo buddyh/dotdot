@@ -90,7 +90,38 @@ impl BrowserCallBackend {
             .await
             .map_err(runtime)?
             .ok_or_else(|| BackendError::Runtime("Could not locate ChatGPT chat input".into()))?;
+        // Select any leftover draft (say, from a failed earlier attempt) so the insert
+        // replaces it instead of appending to it.
+        if !browser
+            .select_all_in(&sels.chat_input)
+            .await
+            .map_err(runtime)?
+        {
+            return Err(BackendError::Runtime(
+                "ChatGPT chat input disappeared before typing".into(),
+            ));
+        }
         browser.insert_text(text).await.map_err(runtime)?;
+        // Only send when the composer holds exactly this prompt.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let composer = browser
+                .visible_text(&sels.chat_input)
+                .await
+                .map_err(runtime)?;
+            if composer
+                .as_deref()
+                .is_some_and(|actual| composer_matches_prompt(actual, text))
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(BackendError::Runtime(
+                    "ChatGPT composer text does not match the prompt; not sending".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         browser
             .wait_and_click_first(&sels.chat_send, Duration::from_secs(5))
             .await
@@ -187,6 +218,12 @@ impl BrowserCallBackend {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
+}
+
+/// Whether the composer's text is the prompt, ignoring how the editor laid out whitespace
+/// (a contenteditable composer can turn newlines into paragraph breaks).
+fn composer_matches_prompt(composer: &str, prompt: &str) -> bool {
+    composer.split_whitespace().eq(prompt.split_whitespace())
 }
 
 /// Consecutive polls with the active-call controls gone before the call is treated as
@@ -801,6 +838,26 @@ mod tests {
             idle: false,
         };
         assert_eq!(d.observe(poll), Some(HangupReason::AuthRedirect));
+    }
+
+    #[test]
+    fn composer_check_rejects_leftover_draft() {
+        let prompt = "Remind Buddy about the 3pm call";
+        assert!(composer_matches_prompt(prompt, prompt));
+        assert!(composer_matches_prompt(
+            "  Remind Buddy about\n\nthe 3pm call\n",
+            prompt
+        ));
+        // An old draft left in the composer plus the new prompt must not be sent.
+        assert!(!composer_matches_prompt(
+            "Old draft textRemind Buddy about the 3pm call",
+            prompt
+        ));
+        assert!(!composer_matches_prompt(
+            "Old draft Remind Buddy about the 3pm call",
+            prompt
+        ));
+        assert!(!composer_matches_prompt("", prompt));
     }
 
     #[test]
