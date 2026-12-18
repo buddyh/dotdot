@@ -168,8 +168,16 @@ pub async fn run_doctor(
         ),
     }
     let api_var = &config.bridge.api_token_env;
+    let bridge_token = config.resolve_bridge_token(dotenv_path).ok();
     let raw_api_token = resolve_optional_secret(api_var, dotenv_path);
     match raw_api_token.as_deref().map(unsafe_api_token_reason) {
+        Some(None) if raw_api_token == bridge_token => report.push(
+            "api-token",
+            CheckStatus::Fail,
+            format!(
+                "{api_var}=SET{dotenv_note} but matches {token_var} (HTTP control API off; give it its own token)"
+            ),
+        ),
         Some(None) => report.push(
             "api-token",
             CheckStatus::Ok,
@@ -476,5 +484,30 @@ mod tests {
             !table.contains(secret),
             "doctor output must never leak secret"
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_fails_when_api_token_matches_satellite_token() {
+        let dir = tempdir().unwrap();
+        let env_path = dir.path().join(".env");
+        let shared = "shared-token-should-fail-123456789";
+        std::fs::write(
+            &env_path,
+            format!("DOTDOT_TEST_SAME_TOKEN={shared}\nDOTDOT_TEST_SAME_API_TOKEN={shared}\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.bridge.backend = BackendKind::ModularPipeline;
+        cfg.bridge.auth_token_env = "DOTDOT_TEST_SAME_TOKEN".to_string();
+        cfg.bridge.api_token_env = "DOTDOT_TEST_SAME_API_TOKEN".to_string();
+
+        let report = run_doctor(&cfg, Some(&env_path), false, false)
+            .await
+            .unwrap();
+        let api_row = report.rows.iter().find(|r| r.check == "api-token").unwrap();
+        assert_eq!(api_row.status, CheckStatus::Fail);
+        assert!(report.has_failures());
+        assert!(!report.render_table().contains(shared));
     }
 }
