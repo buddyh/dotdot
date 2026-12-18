@@ -131,15 +131,27 @@ pub fn shell_quote(raw: &str) -> String {
 }
 
 #[derive(Serialize)]
-struct SatelliteOnlyToml<'a> {
-    satellite: &'a SatelliteConfig,
+struct SatelliteOnlyToml {
+    satellite: toml::Table,
 }
+
+/// Satellite keys added after the v0.2.0 release. v0.2.0 parses `[satellite]` with
+/// `deny_unknown_fields`, so these keys are left out of the rendered config while they hold
+/// their default values. That keeps the config readable by a v0.2.0 release binary.
+const POST_V0_2_0_SATELLITE_KEYS: &[&str] = &["allow_server_initiated_calls", "proactive_earcon"];
 
 /// Render a satellite-only TOML configuration containing ONLY `[satellite]`.
 pub fn render_satellite_toml(config: &AppConfig) -> Result<String> {
-    let wrapper = SatelliteOnlyToml {
-        satellite: &config.satellite,
-    };
+    let mut satellite = toml::Table::try_from(&config.satellite)
+        .context("failed to serialize satellite-only TOML config")?;
+    let defaults = toml::Table::try_from(SatelliteConfig::default())
+        .context("failed to serialize default satellite config")?;
+    for key in POST_V0_2_0_SATELLITE_KEYS {
+        if satellite.get(*key) == defaults.get(*key) {
+            satellite.remove(*key);
+        }
+    }
+    let wrapper = SatelliteOnlyToml { satellite };
     let body = toml::to_string_pretty(&wrapper)
         .context("failed to serialize satellite-only TOML config")?;
     Ok(format!(
@@ -685,6 +697,92 @@ mod tests {
         parsed.validate().unwrap();
         assert_eq!(parsed.satellite.device_id, "echo-dot-kitchen");
         assert!(parsed.satellite.enable_wake_word);
+    }
+
+    /// `[satellite]` exactly as v0.2.0 (`git show v0.2.0:src/config.rs`) parses it: strict, and
+    /// without `allow_server_initiated_calls` or `proactive_earcon`.
+    #[allow(dead_code)]
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct SatelliteConfigV020 {
+        device_id: String,
+        bridge_url: String,
+        auth_token_env: String,
+        assistant_mic_sock: String,
+        call_mic_sock: String,
+        ring_control_fifo: String,
+        mute_state_file: String,
+        pipewire_runtime_dir: String,
+        action_button_device_name: String,
+        action_button_keycode: u16,
+        enable_action_button: bool,
+        enable_wake_word: bool,
+        wake_word_model: String,
+        wake_word_phrase: String,
+        wake_word_threshold: f32,
+        wake_word_score: f32,
+        wake_word_threads: i32,
+        play_earcons: bool,
+    }
+
+    impl Default for SatelliteConfigV020 {
+        fn default() -> Self {
+            Self {
+                device_id: "echo-dot-1".to_string(),
+                bridge_url: "ws://127.0.0.1:8765/ws".to_string(),
+                auth_token_env: "DOTDOT_TOKEN".to_string(),
+                assistant_mic_sock: "/run/biscuit-mic/assistant.sock".to_string(),
+                call_mic_sock: "/run/biscuit-mic/call.sock".to_string(),
+                ring_control_fifo: "/run/biscuit-ring/control".to_string(),
+                mute_state_file: "/run/biscuit-audio/muted".to_string(),
+                pipewire_runtime_dir: "/run/pipewire".to_string(),
+                action_button_device_name: "mt6779-keypad".to_string(),
+                action_button_keycode: 583,
+                enable_action_button: true,
+                enable_wake_word: false,
+                wake_word_model:
+                    "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+                        .to_string(),
+                wake_word_phrase: "hey dot".to_string(),
+                wake_word_threshold: 0.25,
+                wake_word_score: 1.5,
+                wake_word_threads: 1,
+                play_earcons: true,
+            }
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SatelliteOnlyV020 {
+        #[allow(dead_code)]
+        satellite: SatelliteConfigV020,
+    }
+
+    #[test]
+    fn default_satellite_toml_parses_with_v0_2_0_satellite_config() {
+        let rendered = render_satellite_toml(&AppConfig::default()).unwrap();
+        assert!(!rendered.contains("allow_server_initiated_calls"));
+        assert!(!rendered.contains("proactive_earcon"));
+        toml::from_str::<SatelliteOnlyV020>(&rendered)
+            .expect("default rendered config must stay readable by a v0.2.0 satellite");
+
+        // Main still parses the trimmed config and fills in the defaults.
+        let parsed: AppConfig = toml::from_str(&rendered).unwrap();
+        assert!(!parsed.satellite.allow_server_initiated_calls);
+        assert_eq!(parsed.satellite.proactive_earcon, "setup_mode");
+    }
+
+    #[test]
+    fn satellite_toml_keeps_non_default_post_v0_2_0_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.allow_server_initiated_calls = true;
+        cfg.satellite.proactive_earcon = "wake".to_string();
+
+        let rendered = render_satellite_toml(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&rendered).unwrap();
+        assert!(parsed.satellite.allow_server_initiated_calls);
+        assert_eq!(parsed.satellite.proactive_earcon, "wake");
     }
 
     #[test]
