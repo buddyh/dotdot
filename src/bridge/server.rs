@@ -249,6 +249,7 @@ fn reply_timeout(cfg: &BridgeConfig) -> Duration {
 pub(crate) struct Bridge {
     config: AppConfig,
     token: String,
+    api_token: Option<String>,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
     events: HashMap<BackendKind, mpsc::Sender<BackendEvent>>,
     call_mutex: Mutex<()>,
@@ -262,6 +263,10 @@ pub(crate) struct Bridge {
 impl Bridge {
     pub(crate) fn token(&self) -> &str {
         &self.token
+    }
+
+    pub(crate) fn api_token(&self) -> Option<&str> {
+        self.api_token.as_deref()
     }
 
     fn audio_format(&self) -> AudioFormat {
@@ -1049,6 +1054,7 @@ impl Bridge {
 pub struct BridgeServer {
     config: AppConfig,
     token: String,
+    api_token: Option<String>,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
 }
 
@@ -1059,6 +1065,7 @@ impl BridgeServer {
         Self {
             config,
             token,
+            api_token: None,
             backends,
         }
     }
@@ -1071,8 +1078,15 @@ impl BridgeServer {
         Self {
             config,
             token,
+            api_token: None,
             backends,
         }
+    }
+
+    /// Enable the HTTP control API with its own token. Without one, `/api` is off.
+    pub fn with_api_token(mut self, api_token: Option<String>) -> Self {
+        self.api_token = api_token.filter(|t| !t.is_empty());
+        self
     }
 
     pub async fn bind(&self) -> Result<TcpListener> {
@@ -1131,9 +1145,20 @@ impl BridgeServer {
             receivers.push((kind, rx));
         }
         info!(addr = %local_addr, default_backend = config.bridge.backend.as_str(), routes = ?config.bridge.routes, "dotdot bridge listening for satellite WebSocket and HTTP connections");
+        match self.api_token.as_deref() {
+            None => info!(
+                env = %config.bridge.api_token_env,
+                "HTTP control API is off; set this variable to enable it"
+            ),
+            Some(api_token) if api_token == self.token => warn!(
+                "The control API token matches the satellite token; any satellite can start calls"
+            ),
+            Some(_) => {}
+        }
         let bridge = Arc::new(Bridge {
             config,
             token: self.token,
+            api_token: self.api_token,
             backends: self.backends,
             events,
             call_mutex: Mutex::new(()),
@@ -1203,6 +1228,7 @@ mod tests {
     use serde_json::json;
 
     const TOKEN: &str = "test-secret-token-12345";
+    const API_TOKEN: &str = "test-api-token-67890";
     const LOUD_PCM: [u8; 4] = [0xe8, 0x03, 0xe8, 0x03];
 
     type Satellite = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -1304,11 +1330,10 @@ mod tests {
 
     impl TestBridge {
         async fn start(backend: Arc<FakeBackend>) -> Self {
-            Self::serve(BridgeServer::new(
-                AppConfig::default(),
-                TOKEN.to_string(),
-                backend,
-            ))
+            Self::serve(
+                BridgeServer::new(AppConfig::default(), TOKEN.to_string(), backend)
+                    .with_api_token(Some(API_TOKEN.to_string())),
+            )
             .await
         }
 
@@ -1340,7 +1365,7 @@ mod tests {
             let resp = self
                 .http
                 .get(self.url("/api/devices"))
-                .bearer_auth(TOKEN)
+                .bearer_auth(API_TOKEN)
                 .send()
                 .await
                 .unwrap();
@@ -1352,7 +1377,7 @@ mod tests {
             let req = self
                 .http
                 .post(self.url("/api/calls"))
-                .bearer_auth(TOKEN)
+                .bearer_auth(API_TOKEN)
                 .json(&body);
             tokio::spawn(async move {
                 let resp = req.send().await.unwrap();
@@ -1363,7 +1388,7 @@ mod tests {
         async fn stop_call(&self) -> serde_json::Value {
             self.http
                 .post(self.url("/api/calls/stop"))
-                .bearer_auth(TOKEN)
+                .bearer_auth(API_TOKEN)
                 .send()
                 .await
                 .unwrap()
@@ -1594,6 +1619,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status(wrong), 401);
+        let satellite_token = bridge
+            .http
+            .get(&devices_url)
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(satellite_token), 401);
         let unauth_big = bridge
             .http
             .post(&calls_url)
@@ -1605,7 +1638,7 @@ mod tests {
         let big = bridge
             .http
             .post(&calls_url)
-            .bearer_auth(TOKEN)
+            .bearer_auth(API_TOKEN)
             .body(oversized)
             .send()
             .await
@@ -1614,7 +1647,7 @@ mod tests {
         let not_json = bridge
             .http
             .post(&calls_url)
-            .bearer_auth(TOKEN)
+            .bearer_auth(API_TOKEN)
             .body("not json")
             .send()
             .await
@@ -1639,6 +1672,31 @@ mod tests {
         }
         assert_eq!(bridge.stop_call().await["status"], "idle");
 
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http_api_is_off_without_its_own_token() {
+        let bridge = TestBridge::serve(BridgeServer::new(
+            AppConfig::default(),
+            TOKEN.to_string(),
+            Arc::new(FakeBackend::default()),
+        ))
+        .await;
+        for token in [TOKEN, API_TOKEN] {
+            let resp = bridge
+                .http
+                .get(bridge.url("/api/devices"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 403);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["error"], "api_disabled");
+        }
+        // Satellites still connect with their own token.
+        let _satellite = bridge.connect("echo", false, false).await;
         bridge.shutdown().await;
     }
 

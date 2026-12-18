@@ -31,7 +31,8 @@ This document describes the security assumptions, privacy invariants, hardening 
 
 ## Constant-Time Bearer Token Authentication
 
-- Every WebSocket upgrade to `/ws` and every HTTP control request under `/api/` must present `Authorization: Bearer <token>`. The bridge checks the token before it reads a request body, and rejects bodies larger than 64 KiB.
+- Every WebSocket upgrade to `/ws` must present `Authorization: Bearer <token>`.
+- Every HTTP control request under `/api/` must present a separate token from the variable named by `bridge.api_token_env` (default `DOTDOT_API_TOKEN`). `dotdot deploy` copies only the satellite token to Echo Dots, so a compromised Echo Dot cannot start calls on other devices. While that variable is unset, `/api/` answers `403 api_disabled`. The bridge checks the token before it reads a request body, and rejects bodies larger than 64 KiB.
 - The expected secret is loaded from the environment variable named by `bridge.auth_token_env` (default `DOTDOT_TOKEN`), resolved from the process environment or `.env` — never embedded directly in `config.local.toml`.
 - Token comparison uses constant-time byte equality via the [`subtle`](https://crates.io/crates/subtle) crate to mitigate timing side-channel attacks.
 - `dotdot init` generates a cryptographically random token for `.env`. Rotate it by regenerating `DOTDOT_TOKEN` in `.env` and re-running `dotdot deploy`.
