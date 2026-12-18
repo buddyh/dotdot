@@ -77,6 +77,12 @@ impl RingController {
         self.set_state(SessionState::Idle)
     }
 
+    /// Remove our call animations while muted so Nura's own mute layer is visible.
+    /// Clearing these named animations never clears Nura's hardware mute indicator.
+    pub fn sync_state(&self, state: SessionState, muted: bool) -> std::io::Result<bool> {
+        self.set_state(if muted { SessionState::Idle } else { state })
+    }
+
     /// Write a raw command line to the ring FIFO without blocking.
     ///
     /// Returns `Ok(true)` if written, `Ok(false)` if the FIFO is missing or has
@@ -846,6 +852,44 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = reader.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"play act_listening\n");
+    }
+
+    #[test]
+    fn mute_hides_call_ring_and_unmute_restores_current_state() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("control");
+        let c_path = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let ring = RingController::new(fifo);
+
+        for (state, muted, expected_play) in [
+            (SessionState::Listening, false, Some("play act_listening")),
+            (SessionState::Listening, true, None),
+            (SessionState::Idle, true, None),
+            (SessionState::Idle, false, None),
+            (SessionState::Listening, false, Some("play act_listening")),
+        ] {
+            assert!(ring.sync_state(state, muted).unwrap());
+            let mut bytes = [0u8; 1024];
+            let n = reader.read(&mut bytes).unwrap();
+            let commands = std::str::from_utf8(&bytes[..n]).unwrap();
+            let plays: Vec<_> = commands
+                .lines()
+                .filter(|s| s.starts_with("play "))
+                .collect();
+            assert_eq!(plays, expected_play.into_iter().collect::<Vec<_>>());
+            if expected_play.is_none() {
+                assert!(commands.contains("stop act_listening\n"));
+                assert!(commands.contains("stop act_thinking\n"));
+            }
+            assert!(!commands.contains("act_mute"));
+            assert!(!commands.lines().any(|s| s == "clear" || s == "off"));
+        }
     }
 
     #[test]

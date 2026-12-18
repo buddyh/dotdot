@@ -52,13 +52,29 @@ async fn route(req: Request<Incoming>, peer_addr: SocketAddr, bridge: Arc<Bridge
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    if !verify_bearer_header(auth, bridge.token()) {
-        warn!(%peer_addr, path = req.uri().path(), "Rejected request with missing or invalid Bearer token");
+    let path = req.uri().path();
+    let is_api = path == "/api" || path.starts_with("/api/");
+    // The control API has its own token so a satellite's token cannot start calls.
+    let expected = if is_api {
+        match bridge.api_token() {
+            Some(token) => token,
+            None => {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "api_disabled",
+                    "the HTTP control API is off; set the bridge's api_token_env variable",
+                );
+            }
+        }
+    } else {
+        bridge.token()
+    };
+    if !verify_bearer_header(auth, expected) {
+        warn!(%peer_addr, path, "Rejected request with missing or invalid Bearer token");
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
     }
 
-    let path = req.uri().path();
-    if path == "/api" || path.starts_with("/api/") {
+    if is_api {
         return api(req, &bridge).await;
     }
     if path == "/mcp" {
