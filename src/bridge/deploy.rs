@@ -252,6 +252,8 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
     let models_dir_q = shell_quote(&models_dir);
     let remote_bin = format!("{remote_dir}/dotdot");
     let remote_cfg = format!("{remote_dir}/config.local.toml");
+    // Staged next to the installed config so relative paths resolve the same way.
+    let staged_cfg = format!("{remote_cfg}.new");
     let remote_env = format!("{remote_dir}/.env");
 
     let mut steps = Vec::new();
@@ -331,14 +333,16 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         });
     }
 
-    // 4. Write satellite-only TOML config.
+    // 4. Stage the satellite-only TOML config. It replaces the installed config only after
+    //    the preflight check (step 9) accepts it, so a bad config never reaches the next boot.
     let sat_toml = render_satellite_toml(config)?;
     let remote_cfg_q = shell_quote(&remote_cfg);
+    let staged_cfg_q = shell_quote(&staged_cfg);
     steps.push(DeployStep {
         name: "write-config".to_string(),
-        summary: format!("Write satellite-only config to {remote_cfg}"),
+        summary: format!("Stage satellite-only config at {staged_cfg}"),
         action: StepAction::RemoteShell {
-            script: format!("cat > {remote_cfg_q} && chmod 644 {remote_cfg_q}"),
+            script: format!("cat > {staged_cfg_q} && chmod 644 {staged_cfg_q}"),
             plain_stdin: Some(sat_toml),
             redacted_stdin: None,
         },
@@ -400,21 +404,32 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         },
     });
 
-    // 9. Run remote preflight check (`dotdot satellite check --strict`).
+    // 9. Run remote preflight check (`dotdot satellite check --strict`) on the staged config.
     let remote_bin_q = shell_quote(&remote_bin);
     steps.push(DeployStep {
         name: "preflight-check".to_string(),
-        summary: format!("Run `{remote_bin} satellite check --strict`"),
+        summary: format!("Run `{remote_bin} satellite check --strict` on the staged config"),
         action: StepAction::RemoteShell {
             script: format!(
-                "{remote_bin_q} satellite check --strict --config {remote_cfg_q} --dotenv {remote_env_q}"
+                "{remote_bin_q} satellite check --strict --config {staged_cfg_q} --dotenv {remote_env_q}"
             ),
             plain_stdin: None,
             redacted_stdin: None,
         },
     });
 
-    // 10. Enable and restart dotdot-satellite via OpenRC.
+    // 10. Preflight passed: move the staged config into place.
+    steps.push(DeployStep {
+        name: "install-config".to_string(),
+        summary: format!("Install checked config at {remote_cfg}"),
+        action: StepAction::RemoteShell {
+            script: format!("mv -f {staged_cfg_q} {remote_cfg_q}"),
+            plain_stdin: None,
+            redacted_stdin: None,
+        },
+    });
+
+    // 11. Enable and restart dotdot-satellite via OpenRC.
     steps.push(DeployStep {
         name: "restart-service".to_string(),
         summary: "Enable and restart dotdot-satellite via OpenRC".to_string(),
@@ -863,6 +878,52 @@ mod tests {
         }
         let err = build_deploy_plan(&cfg, "token").unwrap_err().to_string();
         assert!(err.contains("allow_server_initiated_calls"), "{err}");
+    }
+
+    fn shell_script<'a>(steps: &'a [DeployStep], name: &str) -> (usize, &'a str) {
+        let idx = steps.iter().position(|s| s.name == name).unwrap();
+        match &steps[idx].action {
+            StepAction::RemoteShell { script, .. } => (idx, script.as_str()),
+            other => panic!("{name} is not a remote shell step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_is_checked_while_staged_and_installed_only_after_preflight() {
+        let mut cfg = AppConfig::default();
+        cfg.deploy.remote_dir = "/var/lib/dotdot".to_string();
+        let steps = build_deploy_plan(&cfg, "token").unwrap();
+
+        let installed = "'/var/lib/dotdot/config.local.toml'";
+        let staged = "'/var/lib/dotdot/config.local.toml.new'";
+
+        let (write_idx, write) = shell_script(&steps, "write-config");
+        assert_eq!(write, format!("cat > {staged} && chmod 644 {staged}"));
+
+        let (preflight_idx, preflight) = shell_script(&steps, "preflight-check");
+        assert!(
+            preflight.contains(&format!("--config {staged} ")),
+            "{preflight}"
+        );
+
+        let (install_idx, install) = shell_script(&steps, "install-config");
+        assert_eq!(install, format!("mv -f {staged} {installed}"));
+
+        let (restart_idx, _) = shell_script(&steps, "restart-service");
+        assert!(write_idx < preflight_idx);
+        assert!(preflight_idx < install_idx);
+        assert!(install_idx < restart_idx);
+
+        // Nothing before the preflight touches the installed config.
+        for step in &steps[..preflight_idx] {
+            if let StepAction::RemoteShell { script, .. } = &step.action {
+                assert!(
+                    !script.contains(installed),
+                    "{} writes the installed config before preflight: {script}",
+                    step.name
+                );
+            }
+        }
     }
 
     #[test]
