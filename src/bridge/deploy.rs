@@ -131,15 +131,33 @@ pub fn shell_quote(raw: &str) -> String {
 }
 
 #[derive(Serialize)]
-struct SatelliteOnlyToml<'a> {
-    satellite: &'a SatelliteConfig,
+struct SatelliteOnlyToml {
+    satellite: toml::Table,
+}
+
+/// Satellite keys added after the v0.2.0 release. v0.2.0 parses `[satellite]` with
+/// `deny_unknown_fields`, so these keys are left out of the rendered config while they hold
+/// their default values. That keeps the config readable by a v0.2.0 release binary.
+const POST_V0_2_0_SATELLITE_KEYS: &[&str] = &["allow_server_initiated_calls", "proactive_earcon"];
+
+/// Serialize `[satellite]` and drop post-v0.2.0 keys that hold their default values.
+fn satellite_table(sat: &SatelliteConfig) -> Result<toml::Table> {
+    let mut satellite =
+        toml::Table::try_from(sat).context("failed to serialize satellite-only TOML config")?;
+    let defaults = toml::Table::try_from(SatelliteConfig::default())
+        .context("failed to serialize default satellite config")?;
+    for key in POST_V0_2_0_SATELLITE_KEYS {
+        if satellite.get(*key) == defaults.get(*key) {
+            satellite.remove(*key);
+        }
+    }
+    Ok(satellite)
 }
 
 /// Render a satellite-only TOML configuration containing ONLY `[satellite]`.
 pub fn render_satellite_toml(config: &AppConfig) -> Result<String> {
-    let wrapper = SatelliteOnlyToml {
-        satellite: &config.satellite,
-    };
+    let satellite = satellite_table(&config.satellite)?;
+    let wrapper = SatelliteOnlyToml { satellite };
     let body = toml::to_string_pretty(&wrapper)
         .context("failed to serialize satellite-only TOML config")?;
     Ok(format!(
@@ -186,6 +204,33 @@ pub fn resolve_satellite_binary_source(config: &AppConfig) -> BinarySource {
     }
 }
 
+/// Refuse settings the release binary can't read before deploy writes anything.
+///
+/// The release archive is v0.2.0, which rejects unknown `[satellite]` keys. If the config
+/// needs a newer key (for example `allow_server_initiated_calls = true`), the satellite would
+/// fail to start on that config, so require a binary built from this checkout instead.
+pub fn ensure_binary_supports_config(config: &AppConfig, source: &BinarySource) -> Result<()> {
+    if !matches!(source, BinarySource::ReleaseTarball { .. }) {
+        return Ok(());
+    }
+    let satellite = satellite_table(&config.satellite)?;
+    let unsupported: Vec<&str> = POST_V0_2_0_SATELLITE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| satellite.contains_key(*key))
+        .collect();
+    if !unsupported.is_empty() {
+        bail!(
+            "satellite.{} needs a newer satellite than the release archive ({}), which rejects \
+             these settings. Build the satellite locally (target/aarch64-unknown-linux-musl/release/dotdot) \
+             or set deploy.satellite_binary_path, or reset these settings to their defaults.",
+            unsupported.join(", satellite."),
+            source.describe()
+        );
+    }
+    Ok(())
+}
+
 pub fn resolve_sherpa_lib_path(config: &AppConfig) -> Option<PathBuf> {
     let configured = config.deploy.sherpa_lib_path.trim();
     if configured.is_empty() {
@@ -207,6 +252,8 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
     let models_dir_q = shell_quote(&models_dir);
     let remote_bin = format!("{remote_dir}/dotdot");
     let remote_cfg = format!("{remote_dir}/config.local.toml");
+    // Staged next to the installed config so relative paths resolve the same way.
+    let staged_cfg = format!("{remote_cfg}.new");
     let remote_env = format!("{remote_dir}/.env");
 
     let mut steps = Vec::new();
@@ -224,6 +271,7 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
 
     // 2. Upload aarch64-unknown-linux-musl dotdot binary.
     let bin_source = resolve_satellite_binary_source(config);
+    ensure_binary_supports_config(config, &bin_source)?;
     steps.push(DeployStep {
         name: "upload-binary".to_string(),
         summary: format!("Install aarch64 dotdot binary to {remote_bin}"),
@@ -285,14 +333,16 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         });
     }
 
-    // 4. Write satellite-only TOML config.
+    // 4. Stage the satellite-only TOML config. It replaces the installed config only after
+    //    the preflight check (step 9) accepts it, so a bad config never reaches the next boot.
     let sat_toml = render_satellite_toml(config)?;
     let remote_cfg_q = shell_quote(&remote_cfg);
+    let staged_cfg_q = shell_quote(&staged_cfg);
     steps.push(DeployStep {
         name: "write-config".to_string(),
-        summary: format!("Write satellite-only config to {remote_cfg}"),
+        summary: format!("Stage satellite-only config at {staged_cfg}"),
         action: StepAction::RemoteShell {
-            script: format!("cat > {remote_cfg_q} && chmod 644 {remote_cfg_q}"),
+            script: format!("cat > {staged_cfg_q} && chmod 644 {staged_cfg_q}"),
             plain_stdin: Some(sat_toml),
             redacted_stdin: None,
         },
@@ -354,21 +404,32 @@ pub fn build_deploy_plan(config: &AppConfig, token: &str) -> Result<Vec<DeploySt
         },
     });
 
-    // 9. Run remote preflight check (`dotdot satellite check --strict`).
+    // 9. Run remote preflight check (`dotdot satellite check --strict`) on the staged config.
     let remote_bin_q = shell_quote(&remote_bin);
     steps.push(DeployStep {
         name: "preflight-check".to_string(),
-        summary: format!("Run `{remote_bin} satellite check --strict`"),
+        summary: format!("Run `{remote_bin} satellite check --strict` on the staged config"),
         action: StepAction::RemoteShell {
             script: format!(
-                "{remote_bin_q} satellite check --strict --config {remote_cfg_q} --dotenv {remote_env_q}"
+                "{remote_bin_q} satellite check --strict --config {staged_cfg_q} --dotenv {remote_env_q}"
             ),
             plain_stdin: None,
             redacted_stdin: None,
         },
     });
 
-    // 10. Enable and restart dotdot-satellite via OpenRC.
+    // 10. Preflight passed: move the staged config into place.
+    steps.push(DeployStep {
+        name: "install-config".to_string(),
+        summary: format!("Install checked config at {remote_cfg}"),
+        action: StepAction::RemoteShell {
+            script: format!("mv -f {staged_cfg_q} {remote_cfg_q}"),
+            plain_stdin: None,
+            redacted_stdin: None,
+        },
+    });
+
+    // 11. Enable and restart dotdot-satellite via OpenRC.
     steps.push(DeployStep {
         name: "restart-service".to_string(),
         summary: "Enable and restart dotdot-satellite via OpenRC".to_string(),
@@ -685,6 +746,184 @@ mod tests {
         parsed.validate().unwrap();
         assert_eq!(parsed.satellite.device_id, "echo-dot-kitchen");
         assert!(parsed.satellite.enable_wake_word);
+    }
+
+    /// `[satellite]` exactly as v0.2.0 (`git show v0.2.0:src/config.rs`) parses it: strict, and
+    /// without `allow_server_initiated_calls` or `proactive_earcon`.
+    #[allow(dead_code)]
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct SatelliteConfigV020 {
+        device_id: String,
+        bridge_url: String,
+        auth_token_env: String,
+        assistant_mic_sock: String,
+        call_mic_sock: String,
+        ring_control_fifo: String,
+        mute_state_file: String,
+        pipewire_runtime_dir: String,
+        action_button_device_name: String,
+        action_button_keycode: u16,
+        enable_action_button: bool,
+        enable_wake_word: bool,
+        wake_word_model: String,
+        wake_word_phrase: String,
+        wake_word_threshold: f32,
+        wake_word_score: f32,
+        wake_word_threads: i32,
+        play_earcons: bool,
+    }
+
+    impl Default for SatelliteConfigV020 {
+        fn default() -> Self {
+            Self {
+                device_id: "echo-dot-1".to_string(),
+                bridge_url: "ws://127.0.0.1:8765/ws".to_string(),
+                auth_token_env: "DOTDOT_TOKEN".to_string(),
+                assistant_mic_sock: "/run/biscuit-mic/assistant.sock".to_string(),
+                call_mic_sock: "/run/biscuit-mic/call.sock".to_string(),
+                ring_control_fifo: "/run/biscuit-ring/control".to_string(),
+                mute_state_file: "/run/biscuit-audio/muted".to_string(),
+                pipewire_runtime_dir: "/run/pipewire".to_string(),
+                action_button_device_name: "mt6779-keypad".to_string(),
+                action_button_keycode: 583,
+                enable_action_button: true,
+                enable_wake_word: false,
+                wake_word_model:
+                    "/var/lib/dotdot/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+                        .to_string(),
+                wake_word_phrase: "hey dot".to_string(),
+                wake_word_threshold: 0.25,
+                wake_word_score: 1.5,
+                wake_word_threads: 1,
+                play_earcons: true,
+            }
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SatelliteOnlyV020 {
+        #[allow(dead_code)]
+        satellite: SatelliteConfigV020,
+    }
+
+    #[test]
+    fn default_satellite_toml_parses_with_v0_2_0_satellite_config() {
+        let rendered = render_satellite_toml(&AppConfig::default()).unwrap();
+        assert!(!rendered.contains("allow_server_initiated_calls"));
+        assert!(!rendered.contains("proactive_earcon"));
+        toml::from_str::<SatelliteOnlyV020>(&rendered)
+            .expect("default rendered config must stay readable by a v0.2.0 satellite");
+
+        // Main still parses the trimmed config and fills in the defaults.
+        let parsed: AppConfig = toml::from_str(&rendered).unwrap();
+        assert!(!parsed.satellite.allow_server_initiated_calls);
+        assert_eq!(parsed.satellite.proactive_earcon, "setup_mode");
+    }
+
+    #[test]
+    fn satellite_toml_keeps_non_default_post_v0_2_0_fields() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.allow_server_initiated_calls = true;
+        cfg.satellite.proactive_earcon = "wake".to_string();
+
+        let rendered = render_satellite_toml(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&rendered).unwrap();
+        assert!(parsed.satellite.allow_server_initiated_calls);
+        assert_eq!(parsed.satellite.proactive_earcon, "wake");
+    }
+
+    fn release_source() -> BinarySource {
+        BinarySource::ReleaseTarball {
+            url: GITHUB_RELEASE_ARCHIVE_URL.to_string(),
+            checksums_url: GITHUB_RELEASE_CHECKSUMS_URL.to_string(),
+        }
+    }
+
+    #[test]
+    fn release_binary_refuses_server_initiated_call_opt_in() {
+        let mut cfg = AppConfig::default();
+        ensure_binary_supports_config(&cfg, &release_source()).unwrap();
+
+        cfg.satellite.allow_server_initiated_calls = true;
+        let err = ensure_binary_supports_config(&cfg, &release_source())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("allow_server_initiated_calls"), "{err}");
+        assert!(err.contains("deploy.satellite_binary_path"), "{err}");
+
+        // A binary built from this checkout understands the setting.
+        let local = BinarySource::LocalFile(PathBuf::from("/tmp/dotdot"));
+        ensure_binary_supports_config(&cfg, &local).unwrap();
+    }
+
+    #[test]
+    fn release_binary_refuses_custom_proactive_earcon() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.proactive_earcon = "wake".to_string();
+        let err = ensure_binary_supports_config(&cfg, &release_source())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proactive_earcon"), "{err}");
+    }
+
+    #[test]
+    fn deploy_plan_with_opt_in_fails_before_any_step_when_using_release() {
+        let mut cfg = AppConfig::default();
+        cfg.satellite.allow_server_initiated_calls = true;
+        // Only meaningful when no local or configured ARM build is present.
+        if resolve_satellite_binary_source(&cfg) != release_source() {
+            return;
+        }
+        let err = build_deploy_plan(&cfg, "token").unwrap_err().to_string();
+        assert!(err.contains("allow_server_initiated_calls"), "{err}");
+    }
+
+    fn shell_script<'a>(steps: &'a [DeployStep], name: &str) -> (usize, &'a str) {
+        let idx = steps.iter().position(|s| s.name == name).unwrap();
+        match &steps[idx].action {
+            StepAction::RemoteShell { script, .. } => (idx, script.as_str()),
+            other => panic!("{name} is not a remote shell step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_is_checked_while_staged_and_installed_only_after_preflight() {
+        let mut cfg = AppConfig::default();
+        cfg.deploy.remote_dir = "/var/lib/dotdot".to_string();
+        let steps = build_deploy_plan(&cfg, "token").unwrap();
+
+        let installed = "'/var/lib/dotdot/config.local.toml'";
+        let staged = "'/var/lib/dotdot/config.local.toml.new'";
+
+        let (write_idx, write) = shell_script(&steps, "write-config");
+        assert_eq!(write, format!("cat > {staged} && chmod 644 {staged}"));
+
+        let (preflight_idx, preflight) = shell_script(&steps, "preflight-check");
+        assert!(
+            preflight.contains(&format!("--config {staged} ")),
+            "{preflight}"
+        );
+
+        let (install_idx, install) = shell_script(&steps, "install-config");
+        assert_eq!(install, format!("mv -f {staged} {installed}"));
+
+        let (restart_idx, _) = shell_script(&steps, "restart-service");
+        assert!(write_idx < preflight_idx);
+        assert!(preflight_idx < install_idx);
+        assert!(install_idx < restart_idx);
+
+        // Nothing before the preflight touches the installed config.
+        for step in &steps[..preflight_idx] {
+            if let StepAction::RemoteShell { script, .. } = &step.action {
+                assert!(
+                    !script.contains(installed),
+                    "{} writes the installed config before preflight: {script}",
+                    step.name
+                );
+            }
+        }
     }
 
     #[test]

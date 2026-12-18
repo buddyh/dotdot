@@ -131,7 +131,7 @@ dotdot deploy --dry-run
 dotdot deploy
 ```
 
-`dotdot deploy` uses `deploy.satellite_binary_path` if set, then looks for a local `target/aarch64-unknown-linux-musl/release/dotdot` build. Otherwise it downloads the latest GitHub release and checks its digest when `SHA256SUMS.txt` and `sha256sum` are available. It sends the satellite settings and bridge token, installs the optional wake-word files and [OpenRC service](deploy/openrc/dotdot-satellite.initd), and starts `dotdot-satellite`.
+`dotdot deploy` uses `deploy.satellite_binary_path` if set, then looks for a local `target/aarch64-unknown-linux-musl/release/dotdot` build. Otherwise it downloads the latest GitHub release and checks its digest when `SHA256SUMS.txt` and `sha256sum` are available. The v0.2.0 release can't read `satellite.allow_server_initiated_calls` or `satellite.proactive_earcon`, so deploy refuses either setting with the release binary. Build the satellite locally to use them. It sends the satellite settings and bridge token, installs the optional wake-word files and [OpenRC service](deploy/openrc/dotdot-satellite.initd), and starts `dotdot-satellite`.
 
 > **Why `/var/lib/dotdot` instead of `/opt`?** On Nura / postmarketOS for the Echo Dot 2, `/opt` is a tiny ~14 MB persist partition. Keep `deploy.remote_dir` (and any wake-word models) under `/var/lib/dotdot` on the root filesystem.
 
