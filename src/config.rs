@@ -81,6 +81,13 @@ impl BackendKind {
         }
     }
 
+    pub(crate) fn supports_opening_prompt(self) -> bool {
+        match self {
+            Self::ChatgptDotCall | Self::ModularPipeline => true,
+            Self::MuseGadgetCall => false,
+        }
+    }
+
     pub fn parse_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "chatgpt-dot-call" | "chatgpt_dot_call" | "chatgpt" | "dot" => {
@@ -117,12 +124,16 @@ pub struct BridgeConfig {
     pub host: String,
     pub port: u16,
     pub auth_token_env: String,
+    /// Separate secret for the HTTP control API. Satellites never receive it.
+    /// The API is off while this variable is unset.
+    pub api_token_env: String,
     pub backend: BackendKind,
     /// Optional wake-word label -> backend route overrides (e.g. `hey_dot = "chatgpt-dot-call"`,
     /// `hey_muse = "muse-gadget-call"`). Unmatched triggers and Action button presses use `backend`.
     pub routes: HashMap<String, BackendKind>,
     pub idle_timeout_sec: u64,
     pub max_call_duration_sec: u64,
+    pub proactive_reply_timeout_sec: u64,
 }
 
 impl Default for BridgeConfig {
@@ -131,10 +142,12 @@ impl Default for BridgeConfig {
             host: "0.0.0.0".to_string(),
             port: 8765,
             auth_token_env: "DOTDOT_TOKEN".to_string(),
+            api_token_env: "DOTDOT_API_TOKEN".to_string(),
             backend: BackendKind::ChatgptDotCall,
             routes: HashMap::new(),
             idle_timeout_sec: 90,
             max_call_duration_sec: 1800,
+            proactive_reply_timeout_sec: 15,
         }
     }
 }
@@ -215,6 +228,8 @@ pub struct ChatGptDotSelectors {
     pub mute_button: Vec<String>,
     pub unmute_button: Vec<String>,
     pub active_call: Vec<String>,
+    pub chat_input: Vec<String>,
+    pub chat_send: Vec<String>,
 }
 
 impl Default for ChatGptDotSelectors {
@@ -242,6 +257,16 @@ impl Default for ChatGptDotSelectors {
             active_call: vec![
                 r#"button[aria-label="Hang up"]"#.to_string(),
                 r#"button[aria-label*="End call" i]"#.to_string(),
+            ],
+            chat_input: vec![
+                "#prompt-textarea".to_string(),
+                r#"[contenteditable="true"][role="textbox"]"#.to_string(),
+                "textarea".to_string(),
+            ],
+            chat_send: vec![
+                r#"button[data-testid="send-button"]"#.to_string(),
+                "#composer-submit-button".to_string(),
+                r#"button[aria-label*="Send" i]"#.to_string(),
             ],
         }
     }
@@ -376,6 +401,8 @@ pub struct SatelliteConfig {
     pub wake_word_score: f32,
     pub wake_word_threads: i32,
     pub play_earcons: bool,
+    pub allow_server_initiated_calls: bool,
+    pub proactive_earcon: String,
 }
 
 impl Default for SatelliteConfig {
@@ -401,6 +428,8 @@ impl Default for SatelliteConfig {
             wake_word_score: 1.5,
             wake_word_threads: 1,
             play_earcons: true,
+            allow_server_initiated_calls: false,
+            proactive_earcon: "setup_mode".to_string(),
         }
     }
 }
@@ -462,6 +491,11 @@ impl AppConfig {
         if self.bridge.max_call_duration_sec < self.bridge.idle_timeout_sec {
             return Err(ConfigError::Validation(
                 "bridge.max_call_duration_sec must be >= bridge.idle_timeout_sec".into(),
+            ));
+        }
+        if self.bridge.proactive_reply_timeout_sec == 0 {
+            return Err(ConfigError::Validation(
+                "bridge.proactive_reply_timeout_sec must be > 0".into(),
             ));
         }
         if self.pipewire.sample_rate != DEFAULT_SAMPLE_RATE {
@@ -540,6 +574,11 @@ impl AppConfig {
 
     pub fn resolve_bridge_token(&self, dotenv_path: Option<&Path>) -> Result<String, ConfigError> {
         resolve_secret(&self.bridge.auth_token_env, dotenv_path)
+    }
+
+    /// The control API token, or `None` when the API is off.
+    pub fn resolve_api_token(&self, dotenv_path: Option<&Path>) -> Option<String> {
+        resolve_optional_secret(&self.bridge.api_token_env, dotenv_path)
     }
 
     pub fn resolve_satellite_token(
@@ -660,6 +699,18 @@ mod tests {
         assert_eq!(cfg.bridge.port, 8765);
         assert_eq!(cfg.pipewire.frame_bytes(), 640);
         assert_eq!(cfg.satellite.wake_word_phrase, "hey dot");
+        assert_eq!(cfg.bridge.proactive_reply_timeout_sec, 15);
+        assert!(!cfg.satellite.allow_server_initiated_calls);
+        assert_eq!(cfg.satellite.proactive_earcon, "setup_mode");
+    }
+
+    #[test]
+    fn validates_proactive_reply_timeout() {
+        let mut cfg = AppConfig::default();
+        cfg.bridge.proactive_reply_timeout_sec = 0;
+        assert!(cfg.validate().is_err());
+        cfg.bridge.proactive_reply_timeout_sec = cfg.bridge.max_call_duration_sec + 1;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

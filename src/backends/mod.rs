@@ -37,6 +37,8 @@ pub enum BackendEvent {
         code: String,
         message: String,
     },
+    /// Reserved for the bridge to mark the end of a call in the backend event queue.
+    Fence(u64),
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -45,6 +47,12 @@ pub trait VoiceBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn start(&self, events: mpsc::Sender<BackendEvent>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn start_call(&self) -> BoxFuture<'_, Result<(), BackendError>>;
+    fn start_proactive_call(
+        &self,
+        _prompt: Option<String>,
+    ) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.start_call()
+    }
     fn stop_call(&self, reason: String) -> BoxFuture<'_, Result<(), BackendError>>;
     fn send_uplink_pcm(&self, pcm: Vec<u8>) -> BoxFuture<'_, Result<(), BackendError>>;
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), BackendError>>;
