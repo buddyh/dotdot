@@ -811,6 +811,21 @@ fn proactive_chime_pcm(sample_rate: u32, channels: u16) -> Vec<u8> {
     pcm
 }
 
+/// Writes an executable test script without racing concurrent forks: a file this process
+/// had open for writing can fail to exec with ETXTBSY, so a child process installs it.
+#[cfg(test)]
+pub(crate) fn install_test_script(path: &Path, contents: &str) {
+    let source = path.with_extension("src");
+    std::fs::write(&source, contents).unwrap();
+    let status = std::process::Command::new("install")
+        .arg("-m700")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "install {} failed", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,15 +954,11 @@ mod tests {
     }
 
     fn fake_earcon(dir: &Path, path_reply: &str) -> EarconPlayer {
-        use std::os::unix::fs::PermissionsExt;
-
         let player = dir.join("biscuit-earcon");
-        std::fs::write(
+        install_test_script(
             &player,
-            format!("#!/bin/sh\nif [ \"$1\" = --path ]; then {path_reply}; fi\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+            &format!("#!/bin/sh\nif [ \"$1\" = --path ]; then {path_reply}; fi\n"),
+        );
         EarconPlayer::new("", true).with_binary(player)
     }
 

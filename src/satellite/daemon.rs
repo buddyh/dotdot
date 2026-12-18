@@ -807,20 +807,16 @@ mod tests {
     /// A stand-in `biscuit-earcon` whose `--path` resolves to a real file and whose
     /// playback runs the shell snippet `playing`.
     fn earcon_player(fixture: &ProactiveFixture, playing: &str) -> EarconPlayer {
-        use std::os::unix::fs::PermissionsExt;
-
         let chime = fixture.dir.path().join("chime.wav");
         std::fs::write(&chime, b"RIFF").unwrap();
         let player = fixture.dir.path().join("biscuit-earcon");
-        std::fs::write(
+        crate::satellite::hardware::install_test_script(
             &player,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = --path ]; then echo {}; else {playing}; fi\n",
                 chime.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         EarconPlayer::new("", true).with_binary(player)
     }
 
