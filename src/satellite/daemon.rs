@@ -505,8 +505,13 @@ async fn accept_proactive_start(
     if let Some(reason) = remote_mute_refusal(is_muted, &mute_file) {
         return Err(reason);
     }
-    if let Err(err) = ring.set_state(SessionState::Connecting) {
-        warn!(%err, "Failed to show proactive call on LED ring");
+    // The ring is the only visible sign that a remote call holds the mic open.
+    match ring.set_state(SessionState::Connecting) {
+        Ok(true) => {}
+        indicator => {
+            warn!(?indicator, "Failed to show proactive call on LED ring");
+            return Err("indicator_failed");
+        }
     }
     Ok(spawn_uplink_capture(
         sat.call_mic_sock.clone(),
@@ -766,6 +771,7 @@ mod tests {
         dir: TempDir,
         config: AppConfig,
         ring: RingController,
+        ring_reader: Option<std::fs::File>,
         call_sock: UnixListener,
     }
 
@@ -781,8 +787,17 @@ mod tests {
         )
         .unwrap();
         let call_sock = UnixListener::bind(&config.satellite.call_mic_sock).unwrap();
+        let fifo = dir.path().join("ring-control");
+        let c_path = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let ring_reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
         ProactiveFixture {
-            ring: RingController::new(dir.path().join("ring-control")),
+            ring: RingController::new(fifo),
+            ring_reader: Some(ring_reader),
             dir,
             config,
             call_sock,
@@ -939,6 +954,14 @@ mod tests {
     async fn failed_chime_refuses_and_keeps_mic_closed() {
         let fixture = proactive_fixture(true, false);
         assert_eq!(answer(&fixture, 1).await.err(), Some("chime_failed"));
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn unshown_indicator_refuses_and_keeps_mic_closed() {
+        let mut fixture = proactive_fixture(true, false);
+        fixture.ring_reader.take();
+        assert_eq!(answer(&fixture, 0).await.err(), Some("indicator_failed"));
         assert!(!mic_opened(&fixture).await);
     }
 

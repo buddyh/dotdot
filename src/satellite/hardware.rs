@@ -731,18 +731,35 @@ impl EarconPlayer {
     }
 
     async fn resolves_sound(&self, name: &str) -> bool {
+        self.resolves_sound_with(name, Path::new(NURA_SETUP_CHIME_WAV))
+            .await
+    }
+
+    /// `biscuit-earcon --path <name>` prints the mapped sound file, or fails for an unmapped
+    /// name. Builds without `--path` read it as an unmapped earcon name and exit 0 silently;
+    /// only then may `setup_mode` fall back to Nura's setup chime.
+    async fn resolves_sound_with(&self, name: &str, setup_chime: &Path) -> bool {
         if !self.binary_path.is_file() {
             return false;
         }
-        let resolved = self
+        let Ok(out) = self
             .command()
             .kill_on_drop(true)
             .args(["--path", name])
             .stdout(Stdio::piped())
             .output()
             .await
-            .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty());
-        resolved || (name == "setup_mode" && Path::new(NURA_SETUP_CHIME_WAV).is_file())
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let path = String::from_utf8_lossy(out.stdout.trim_ascii());
+        if !path.is_empty() {
+            return Path::new(path.as_ref()).is_file();
+        }
+        name == "setup_mode" && setup_chime.is_file()
     }
 
     async fn run_to_completion(&self, name: &str) -> anyhow::Result<()> {
@@ -919,6 +936,56 @@ mod tests {
 
         std::fs::write(&path, "0\n").unwrap();
         assert!(!watcher.read_muted());
+    }
+
+    fn fake_earcon(dir: &Path, path_reply: &str) -> EarconPlayer {
+        use std::os::unix::fs::PermissionsExt;
+
+        let player = dir.join("biscuit-earcon");
+        std::fs::write(
+            &player,
+            format!("#!/bin/sh\nif [ \"$1\" = --path ]; then {path_reply}; fi\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+        EarconPlayer::new("", true).with_binary(player)
+    }
+
+    #[tokio::test]
+    async fn chime_resolves_only_to_a_sound_file_that_exists() {
+        let dir = tempdir().unwrap();
+        let wav = dir.path().join("chime.wav");
+        let setup_chime = dir.path().join("setup-chime.wav");
+        std::fs::write(&setup_chime, b"RIFF").unwrap();
+
+        let missing = fake_earcon(dir.path(), &format!("echo {}", wav.display()));
+        assert!(!missing.resolves_sound_with("call", &setup_chime).await);
+
+        std::fs::write(&wav, b"RIFF").unwrap();
+        assert!(missing.resolves_sound_with("call", &setup_chime).await);
+
+        // `--path` says setup_mode is unmapped: don't guess at Nura's setup chime.
+        let unmapped = fake_earcon(dir.path(), "exit 1");
+        assert!(
+            !unmapped
+                .resolves_sound_with("setup_mode", &setup_chime)
+                .await
+        );
+
+        // No `--path` support (silent exit 0): setup_mode may use the setup chime.
+        let unsupported = fake_earcon(dir.path(), "exit 0");
+        assert!(
+            unsupported
+                .resolves_sound_with("setup_mode", &setup_chime)
+                .await
+        );
+        assert!(!unsupported.resolves_sound_with("call", &setup_chime).await);
+        std::fs::remove_file(&setup_chime).unwrap();
+        assert!(
+            !unsupported
+                .resolves_sound_with("setup_mode", &setup_chime)
+                .await
+        );
     }
 
     #[test]
