@@ -53,8 +53,9 @@ async fn route(req: Request<Incoming>, peer_addr: SocketAddr, bridge: Arc<Bridge
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let path = req.uri().path();
-    let is_api = path == "/api" || path.starts_with("/api/");
-    // The control API has its own token so a satellite's token cannot start calls.
+    let is_mcp = path == "/mcp";
+    let is_api = is_mcp || path == "/api" || path.starts_with("/api/");
+    // The control API and MCP have their own token so a satellite's token cannot start calls.
     let expected = if is_api {
         match bridge.api_token() {
             Some(token) => token,
@@ -74,11 +75,11 @@ async fn route(req: Request<Incoming>, peer_addr: SocketAddr, bridge: Arc<Bridge
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
     }
 
+    if is_mcp {
+        return mcp_endpoint(req, &bridge).await;
+    }
     if is_api {
         return api(req, &bridge).await;
-    }
-    if path == "/mcp" {
-        return mcp_endpoint(req, &bridge).await;
     }
     upgrade_websocket(req, peer_addr, bridge)
 }

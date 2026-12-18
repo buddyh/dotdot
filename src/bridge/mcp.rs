@@ -167,6 +167,7 @@ mod tests {
     use crate::protocol::{AudioFormat, ControlMessage, PROTOCOL_VERSION};
 
     const TOKEN: &str = "test-secret-token-12345";
+    const API_TOKEN: &str = "test-api-token-67890";
 
     type Satellite = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -205,9 +206,14 @@ mod tests {
 
     impl TestBridge {
         async fn start(enable_mcp: bool) -> Self {
+            Self::start_with(enable_mcp, Some(API_TOKEN)).await
+        }
+
+        async fn start_with(enable_mcp: bool, api_token: Option<&str>) -> Self {
             let mut config = AppConfig::default();
             config.bridge.enable_mcp = enable_mcp;
-            let server = BridgeServer::new(config, TOKEN.to_string(), Arc::new(NoopBackend));
+            let server = BridgeServer::new(config, TOKEN.to_string(), Arc::new(NoopBackend))
+                .with_api_token(api_token.map(str::to_string));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (shutdown, shutdown_rx) = oneshot::channel::<()>();
@@ -241,7 +247,7 @@ mod tests {
         async fn rpc(&self, method: &str, params: Value) -> Value {
             let resp = self
                 .post(
-                    Some(TOKEN),
+                    Some(API_TOKEN),
                     &json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }),
                 )
                 .send()
@@ -313,7 +319,7 @@ mod tests {
     async fn disabled_mcp_is_not_found_with_or_without_auth() {
         let bridge = TestBridge::start(false).await;
         let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-        for token in [None, Some(TOKEN)] {
+        for token in [None, Some(TOKEN), Some(API_TOKEN)] {
             let resp = bridge.post(token, &ping).send().await.unwrap();
             assert_eq!(resp.status(), 404);
         }
@@ -324,19 +330,33 @@ mod tests {
     async fn enabled_mcp_requires_auth_and_post() {
         let bridge = TestBridge::start(true).await;
         let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-        for token in [None, Some("wrong")] {
+        // The satellite token must not reach MCP tools.
+        for token in [None, Some("wrong"), Some(TOKEN)] {
             let resp = bridge.post(token, &ping).send().await.unwrap();
             assert_eq!(resp.status(), 401);
         }
         let get = bridge
             .http
             .get(format!("http://{}/mcp", bridge.addr))
-            .bearer_auth(TOKEN)
+            .bearer_auth(API_TOKEN)
             .send()
             .await
             .unwrap();
         assert_eq!(get.status(), 405);
         assert_eq!(get.headers()["allow"], "POST");
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enabled_mcp_is_off_without_an_api_token() {
+        let bridge = TestBridge::start_with(true, None).await;
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        for token in [TOKEN, API_TOKEN] {
+            let resp = bridge.post(Some(token), &ping).send().await.unwrap();
+            assert_eq!(resp.status(), 403);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["error"], "api_disabled");
+        }
         bridge.shutdown().await;
     }
 
@@ -357,7 +377,7 @@ mod tests {
 
         let initialized = bridge
             .post(
-                Some(TOKEN),
+                Some(API_TOKEN),
                 &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
             )
             .send()
@@ -417,7 +437,7 @@ mod tests {
 
         let call = tokio::spawn({
             let req = bridge.post(
-                Some(TOKEN),
+                Some(API_TOKEN),
                 &json!({
                     "jsonrpc": "2.0",
                     "id": 8,
@@ -491,7 +511,7 @@ mod tests {
             bridge
                 .http
                 .post(format!("http://{}/mcp", bridge.addr))
-                .bearer_auth(TOKEN)
+                .bearer_auth(API_TOKEN)
                 .body(body)
                 .send()
         };
