@@ -292,12 +292,14 @@ impl SatelliteDaemon {
                     }
                 }
                 Some(()) = button_rx.recv() => {
-                    info!("Action button pressed; sending toggle trigger");
-                    if !session_state.is_active() {
+                    let in_call = session_state.is_active() || local_call_started_at.is_some();
+                    let action = button_action(in_call);
+                    info!(?action, "Action button pressed; sending trigger");
+                    if !in_call {
                         local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
                     }
                     let msg = ControlMessage::Trigger {
-                        action: TriggerAction::Toggle,
+                        action,
                         source: TriggerSource::Button,
                         keyword: None,
                     };
@@ -494,6 +496,16 @@ async fn answer_proactive_start(
         Ok(()) = mute_rx.changed() => Err("muted"),
         Some(()) = button_rx.recv() => Err("declined"),
         _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => Err("shutting_down"),
+    }
+}
+
+/// Say what the button means from this Dot's side. A Toggle could start a new
+/// call if it reached the bridge just after another stop ended this one.
+fn button_action(in_call: bool) -> TriggerAction {
+    if in_call {
+        TriggerAction::Stop
+    } else {
+        TriggerAction::Start
     }
 }
 
@@ -1066,6 +1078,12 @@ mod tests {
             .expect("opted-in unmuted satellite accepts");
         assert!(mic_opened(&fixture).await);
         capture.abort();
+    }
+
+    #[test]
+    fn button_sends_an_explicit_start_or_stop() {
+        assert_eq!(button_action(true), TriggerAction::Stop);
+        assert_eq!(button_action(false), TriggerAction::Start);
     }
 
     #[test]

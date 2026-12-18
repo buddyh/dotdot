@@ -2204,6 +2204,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_trigger_during_another_stop_starts_nothing() {
+        let backend = Arc::new(FakeBackend {
+            gate_stop: true,
+            ..FakeBackend::default()
+        });
+        let bridge = Arc::new(TestBridge::start(Arc::clone(&backend)).await);
+        let mut ws = bridge.connect("echo", true, false).await;
+        send(
+            &mut ws,
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        expect_state(&mut ws, SessionState::Connecting).await;
+        expect_state(&mut ws, SessionState::Listening).await;
+
+        let http_stop = tokio::spawn({
+            let bridge = Arc::clone(&bridge);
+            async move { bridge.stop_call().await }
+        });
+        backend.stop_entered.notified().await;
+        send(
+            &mut ws,
+            ControlMessage::Trigger {
+                action: TriggerAction::Stop,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.stop_release.notify_one();
+        assert_eq!(http_stop.await.unwrap()["status"], "stopped");
+        expect_downlink(&mut ws).await;
+        expect_state(&mut ws, SessionState::Idle).await;
+        expect_silent(&mut ws).await;
+        assert!(!backend.call_active.load(AtomicOrdering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn bridge_server_auth_handshake_trigger_and_audio_roundtrip() {
         let mut cfg = AppConfig::default();
         cfg.bridge.host = "127.0.0.1".to_string();
