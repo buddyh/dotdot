@@ -34,6 +34,11 @@ const READ_LIVENESS_TIMEOUT: Duration = Duration::from_secs(55);
 const LOCAL_TRIGGER_ARM_WINDOW: Duration = Duration::from_secs(30);
 /// Local safety cap on continuous uplink capture independent of bridge watchdogs.
 const LOCAL_MAX_CALL_DURATION: Duration = Duration::from_secs(1800);
+/// Deadline for the proactive chime and ack, kept inside the bridge's ack timeout so the
+/// satellite never accepts a call the bridge has already given up on.
+const PROACTIVE_ACK_DEADLINE: Duration = Duration::from_secs(10);
+const _: () =
+    assert!(PROACTIVE_ACK_DEADLINE.as_millis() < crate::protocol::HANDSHAKE_TIMEOUT.as_millis());
 
 enum PlaybackCommand {
     Pcm(Vec<u8>),
@@ -399,7 +404,7 @@ impl SatelliteDaemon {
                                 }
                                 Ok(ControlMessage::ProactiveStart { call_id }) => {
                                     let in_call = session_state.is_active() || local_call_started_at.is_some();
-                                    let ack = match accept_proactive_start(&self.config, in_call, ring, earcon, is_muted, frame_bytes, &uplink_tx).await {
+                                    let ack = match answer_proactive_start(&self.config, in_call, ring, earcon, is_muted, frame_bytes, &uplink_tx, mute_rx, button_rx, shutdown).await {
                                         Ok(capture) => {
                                             is_call_active.store(true, Ordering::Release);
                                             session_state = SessionState::Connecting;
@@ -465,6 +470,33 @@ impl SatelliteDaemon {
     }
 }
 
+/// Accepts a server-initiated call without going deaf to the room: a mute change or an action
+/// button press during the chime refuses the call, and shutdown abandons it. Dropping the
+/// acceptance kills the chime player.
+#[allow(clippy::too_many_arguments)]
+async fn answer_proactive_start(
+    config: &AppConfig,
+    in_call: bool,
+    ring: &RingController,
+    earcon: &EarconPlayer,
+    is_muted: &Arc<AtomicBool>,
+    frame_bytes: usize,
+    uplink_tx: &mpsc::Sender<Vec<u8>>,
+    mute_rx: &watch::Receiver<bool>,
+    button_rx: &mut mpsc::Receiver<()>,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, &'static str> {
+    // Clones leave the mute change and shutdown for the main loop to handle as usual.
+    let mut mute_rx = mute_rx.clone();
+    let mut shutdown = shutdown.clone();
+    tokio::select! {
+        accepted = accept_proactive_start(config, in_call, ring, earcon, is_muted, frame_bytes, uplink_tx) => accepted,
+        Ok(()) = mute_rx.changed() => Err("muted"),
+        Some(()) = button_rx.recv() => Err("declined"),
+        _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => Err("shutting_down"),
+    }
+}
+
 async fn accept_proactive_start(
     config: &AppConfig,
     in_call: bool,
@@ -496,7 +528,7 @@ async fn accept_proactive_start(
         config.pipewire.sample_rate,
         config.pipewire.channels,
     );
-    let playback = tokio::time::timeout(crate::protocol::HANDSHAKE_TIMEOUT, chime).await;
+    let playback = tokio::time::timeout(PROACTIVE_ACK_DEADLINE, chime).await;
     if !matches!(playback, Ok(Ok(()))) {
         warn!(?playback, "Proactive call chime failed");
         speaker.stop().await;
@@ -958,6 +990,71 @@ mod tests {
         let mut fixture = proactive_fixture(true, false);
         fixture.ring_reader.take();
         assert_eq!(answer(&fixture, 0).await.err(), Some("indicator_failed"));
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    /// Answers with a chime that plays for 5s while `interrupt` acts on the room's inputs.
+    async fn answer_interrupted(
+        fixture: &ProactiveFixture,
+        interrupt: impl FnOnce(mpsc::Sender<()>, watch::Sender<bool>) + Send + 'static,
+    ) -> (Result<JoinHandle<()>, &'static str>, mpsc::Receiver<()>) {
+        let earcon = earcon_player(fixture, "exec sleep 5");
+        let (uplink_tx, _uplink_rx) = mpsc::channel(4);
+        let (button_tx, mut button_rx) = mpsc::channel(4);
+        let (mute_tx, mute_rx) = watch::channel(false);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let is_muted = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            interrupt(button_tx.clone(), mute_tx.clone());
+            // Keep the senders open so a closed channel can't end the select instead.
+            std::future::pending::<()>().await;
+            drop((button_tx, mute_tx));
+        });
+        let started = Instant::now();
+        let answered = answer_proactive_start(
+            &fixture.config,
+            false,
+            &fixture.ring,
+            &earcon,
+            &is_muted,
+            DEFAULT_FRAME_BYTES,
+            &uplink_tx,
+            &mute_rx,
+            &mut button_rx,
+            &shutdown_rx,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the satellite must react during the chime, not after it"
+        );
+        (answered, button_rx)
+    }
+
+    #[tokio::test]
+    async fn button_press_during_chime_declines_instead_of_toggling_later() {
+        let fixture = proactive_fixture(true, false);
+        let (answered, mut button_rx) = answer_interrupted(&fixture, |button, _| {
+            button.try_send(()).unwrap();
+        })
+        .await;
+        assert_eq!(answered.err(), Some("declined"));
+        assert!(
+            button_rx.try_recv().is_err(),
+            "the press must not replay as a toggle"
+        );
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn mute_change_during_chime_refuses_and_keeps_mic_closed() {
+        let fixture = proactive_fixture(true, false);
+        let (answered, _) = answer_interrupted(&fixture, |_, mute| {
+            mute.send(true).unwrap();
+        })
+        .await;
+        assert_eq!(answered.err(), Some("muted"));
         assert!(!mic_opened(&fixture).await);
     }
 
