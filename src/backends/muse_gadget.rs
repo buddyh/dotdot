@@ -965,6 +965,25 @@ struct Inner {
     active: Option<ActiveCall>,
 }
 
+/// Queue the call's Idle before releasing the call slot. A stop that finds no
+/// active call then always lands behind this Idle in the event stream.
+async fn finish_call(
+    inner: &Mutex<Inner>,
+    events: Option<&mpsc::Sender<BackendEvent>>,
+    reason: String,
+) {
+    let mut inner = inner.lock().await;
+    if let Some(tx) = events {
+        let _ = tx
+            .send(BackendEvent::State {
+                state: SessionState::Idle,
+                reason: Some(reason),
+            })
+            .await;
+    }
+    inner.active.take();
+}
+
 pub struct MuseGadgetBackend {
     config: AppConfig,
     dotenv_path: Option<PathBuf>,
@@ -1608,18 +1627,7 @@ impl VoiceBackend for MuseGadgetBackend {
                 let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
 
                 call_active_flag.store(false, Ordering::Release);
-                {
-                    let mut inner = inner_ref.lock().await;
-                    inner.active.take();
-                }
-                if let Some(tx) = &events_tx {
-                    let _ = tx
-                        .send(BackendEvent::State {
-                            state: SessionState::Idle,
-                            reason: Some(end_reason),
-                        })
-                        .await;
-                }
+                finish_call(&inner_ref, events_tx.as_ref(), end_reason).await;
             });
 
             let mut inner = self.inner.lock().await;
@@ -1649,10 +1657,11 @@ impl VoiceBackend for MuseGadgetBackend {
                     call.task.abort();
                     let _ = call.task.await;
                     if let Some(tx) = &events_tx {
-                        let _ = tx.try_send(BackendEvent::State {
+                        let idle = BackendEvent::State {
                             state: SessionState::Idle,
                             reason: Some(reason),
-                        });
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(1), tx.send(idle)).await;
                     }
                 }
             }
@@ -1726,6 +1735,66 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(BackendEvent::State {
             state: SessionState::Idle, reason: Some(reason)
         }) if reason == "button"));
+    }
+
+    #[tokio::test]
+    async fn aborted_call_still_delivers_idle_through_a_busy_event_channel() {
+        let backend = MuseGadgetBackend::new(AppConfig::default(), None);
+        let (events, mut rx) = mpsc::channel(1);
+        events.try_send(BackendEvent::Earcon("x".into())).unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        {
+            let mut inner = backend.inner.lock().await;
+            inner.events = Some(events);
+            inner.active = Some(ActiveCall {
+                cmd_tx,
+                task: tokio::spawn(std::future::pending::<()>()),
+            });
+        }
+        let stop = tokio::spawn(async move { backend.stop_call("button".into()).await });
+        // The router frees a slot shortly after the 4s abort.
+        tokio::time::sleep(Duration::from_millis(4200)).await;
+        assert!(matches!(rx.recv().await, Some(BackendEvent::Earcon(_))));
+        stop.await.unwrap().unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendEvent::State {
+                state: SessionState::Idle,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn finished_call_queues_idle_before_releasing_the_slot() {
+        let backend = MuseGadgetBackend::new(AppConfig::default(), None);
+        let (events, mut rx) = mpsc::channel(1);
+        // A full event channel stretches the window between the two steps.
+        events.try_send(BackendEvent::Earcon("x".into())).unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        backend.inner.lock().await.active = Some(ActiveCall {
+            cmd_tx,
+            task: tokio::spawn(async {}),
+        });
+        let inner = Arc::clone(&backend.inner);
+        let finish = tokio::spawn(async move {
+            finish_call(&inner, Some(&events), "remote_stop".into()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !matches!(backend.inner.try_lock(), Ok(inner) if inner.active.is_none()),
+            "the slot must not look free while Idle is still unsent"
+        );
+        assert!(matches!(rx.recv().await, Some(BackendEvent::Earcon(_))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(BackendEvent::State {
+                state: SessionState::Idle,
+                ..
+            })
+        ));
+        finish.await.unwrap();
+        assert!(backend.inner.lock().await.active.is_none());
     }
 
     #[test]

@@ -256,6 +256,8 @@ pub(crate) struct Bridge {
     call: StdMutex<Option<ActiveCall>>,
     devices: StdMutex<BTreeMap<String, ConnectedDevice>>,
     fenced: watch::Sender<u64>,
+    /// The last call whose Idle reached its owner.
+    idle_sent_call: AtomicU64,
     next_conn_id: AtomicU64,
     next_call_id: AtomicU64,
 }
@@ -527,7 +529,7 @@ impl Bridge {
         should_stop: impl FnOnce(&mut ActiveCall) -> bool,
     ) -> bool {
         let _guard = self.call_mutex.lock().await;
-        let (kind, call_id, stop_audio) = {
+        let (kind, call_id, stop_audio, device_id, conn_id) = {
             let mut call = self.call.lock().unwrap();
             let Some(active) = call.as_mut() else {
                 return false;
@@ -537,13 +539,31 @@ impl Bridge {
             }
             active.phase = CallPhase::Stopping;
             active.stop_audio.send_replace(());
-            (active.backend, active.call_id, active.stop_audio.clone())
+            (
+                active.backend,
+                active.call_id,
+                active.stop_audio.clone(),
+                active.device_id.clone(),
+                active.conn_id,
+            )
         };
         stop_audio.closed().await;
         if let Err(err) = self.backends[&kind].stop_call(reason.to_string()).await {
             warn!(%err, %reason, "Error stopping call");
         }
         self.drain_call_events(kind, call_id).await;
+        // A backend can finish its Idle late or lose it; the owner must still
+        // leave the call.
+        if self.idle_sent_call.load(Ordering::Acquire) != call_id {
+            self.send_control(
+                &device_id,
+                conn_id,
+                ControlMessage::State {
+                    state: SessionState::Idle,
+                    reason: Some(reason.to_string()),
+                },
+            );
+        }
         info!(call_id, %reason, "Voice call stopped");
         true
     }
@@ -775,6 +795,9 @@ impl Bridge {
                     let owner = {
                         let mut call = self.call.lock().unwrap();
                         call.as_mut().filter(|c| c.backend == kind).map(|c| {
+                            if state == SessionState::Idle {
+                                self.idle_sent_call.store(c.call_id, Ordering::Release);
+                            }
                             if state == SessionState::Idle && c.phase != CallPhase::Stopping {
                                 c.phase = CallPhase::Stopping;
                                 c.stop_audio.send_replace(());
@@ -1165,6 +1188,7 @@ impl BridgeServer {
             call: StdMutex::new(None),
             devices: StdMutex::new(BTreeMap::new()),
             fenced: watch::channel(0).0,
+            idle_sent_call: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
             next_call_id: AtomicU64::new(1),
         });
@@ -1239,6 +1263,8 @@ mod tests {
         call_active: AtomicBool,
         muted: AtomicBool,
         gate_stop: bool,
+        /// Stop without emitting Idle, like a backend whose Idle arrives late.
+        silent_stop: bool,
         stop_entered: Notify,
         stop_release: Notify,
     }
@@ -1280,6 +1306,9 @@ mod tests {
                     self.stop_release.notified().await;
                 }
                 self.call_active.store(false, AtomicOrdering::SeqCst);
+                if self.silent_stop {
+                    return Ok(());
+                }
                 if let Some(tx) = self.events.lock().await.as_ref() {
                     if self.gate_stop {
                         let _ = tx.send(BackendEvent::DownlinkPcm(LOUD_PCM.to_vec())).await;
@@ -1808,6 +1837,59 @@ mod tests {
         expect_silent(&mut a).await;
 
         backend.stop_release.notify_one();
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_sends_idle_when_the_backend_idle_is_lost() {
+        let backend = Arc::new(FakeBackend {
+            silent_stop: true,
+            ..FakeBackend::default()
+        });
+        let bridge = TestBridge::start(backend).await;
+        let mut ws = bridge.connect("echo", true, false).await;
+        send(
+            &mut ws,
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        expect_state(&mut ws, SessionState::Connecting).await;
+        expect_state(&mut ws, SessionState::Listening).await;
+
+        assert_eq!(bridge.stop_call().await["status"], "stopped");
+        match next_control(&mut ws).await {
+            ControlMessage::State { state, reason } => {
+                assert_eq!(state, SessionState::Idle);
+                assert_eq!(reason.as_deref(), Some("http_stop"));
+            }
+            other => panic!("expected Idle, got {other:?}"),
+        }
+        expect_silent(&mut ws).await;
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_does_not_repeat_an_idle_the_backend_sent() {
+        let bridge = TestBridge::start(Arc::new(FakeBackend::default())).await;
+        let mut ws = bridge.connect("echo", true, false).await;
+        send(
+            &mut ws,
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        expect_state(&mut ws, SessionState::Connecting).await;
+        expect_state(&mut ws, SessionState::Listening).await;
+        assert_eq!(bridge.stop_call().await["status"], "stopped");
+        expect_state(&mut ws, SessionState::Idle).await;
+        expect_silent(&mut ws).await;
         bridge.shutdown().await;
     }
 
