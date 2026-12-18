@@ -39,7 +39,7 @@ A single Rust binary (`dotdot`, crate `dotdot-bridge`) runs both sides of the li
 +--------------------------------------------+                                  +--------------------------------------------------+
 ```
 
-- **Zero idle audio streaming:** Audio only leaves the Echo Dot when you press the Action button or speak a local on-device wake word.
+- **Zero idle audio streaming:** Audio only leaves the Echo Dot when you press the Action button, speak a local on-device wake word, or the bridge starts a server-initiated call on a device that opted in with `allow_server_initiated_calls = true` (off by default; the Echo Dot chimes before it opens the microphone).
 - **Multi-assistant & custom wake words:** Configure one or more assistants (e.g., `"Hey Dot"` → OpenAI dot, `"Hey Muse"` → Meta Muse, or any custom phrases) in `[bridge.routes]` and `satellite.wake_word_phrase`.
 - **Desktop audio isolation:** For `chatgpt-dot-call`, the bridge creates dedicated PipeWire virtual nodes (`dotdot_mic_sink`, `dotdot_mic`, `dotdot_spk_sink`) without touching your default mic or speakers. Native API backends like `muse-gadget-call` and `modular-pipeline` don't need Chrome or PipeWire at all.
 - **CPU isolation on the Echo Dot:** The OpenRC service pins `dotdot satellite` to CPUs `1-3` via `taskset`, leaving CPU `0` clear for Wi-Fi, USB, and kernel IRQs.
@@ -203,7 +203,13 @@ No audio leaves the Echo Dot while listening for wake words. See **[docs/WAKEWOR
 
 ## Server-Initiated Calls (HTTP API)
 
-The bridge serves a small JSON API on the same port as the satellite WebSocket. It has its own token, which `dotdot deploy` never copies to an Echo Dot, so a satellite's token cannot start calls. The API stays off until you set `DOTDOT_API_TOKEN` in the bridge's `.env` (for example `DOTDOT_API_TOKEN=$(openssl rand -hex 32)`) and restart the bridge. Every request needs `Authorization: Bearer $DOTDOT_API_TOKEN`.
+The bridge serves a small JSON API on the same port as the satellite WebSocket. It has its own token, which `dotdot deploy` never copies to an Echo Dot, so a satellite's token cannot start calls. The API stays off until you set `DOTDOT_API_TOKEN` in the bridge's `.env` and restart the bridge. Generate the token in a shell so only the random value lands in `.env` (the bridge never runs shell commands from `.env`, and it refuses a token that contains `$(` or a backtick):
+
+```sh
+echo "DOTDOT_API_TOKEN=$(openssl rand -hex 32)" >> .env
+```
+
+If you pasted an earlier version of this example into `.env` as text, generate a new token this way and restart the bridge. Every request needs `Authorization: Bearer $DOTDOT_API_TOKEN`. The API shares the bridge's plaintext listener, which binds `0.0.0.0` by default, so keep it on a trusted LAN or behind TLS.
 
 | Request | Result |
 | :--- | :--- |
@@ -211,7 +217,7 @@ The bridge serves a small JSON API on the same port as the satellite WebSocket. 
 | `POST /api/calls` `{"device_id": "echo-dot-1", "prompt": "optional opening"}` | Starts a call on that device and returns its `call_id` |
 | `POST /api/calls/stop` | Ends the active call (`stopped`), or returns `idle` if none is active |
 
-An Echo Dot answers only if its config sets `allow_server_initiated_calls = true` and hardware mute is off. It chimes before it opens the microphone. After the opening, the device has 15 seconds by default for a spoken reply. A sustained reply switches the call to the normal idle timeout. ChatGPT Dot submits the optional prompt as text. The modular pipeline reads it aloud. Muse accepts calls with an empty or omitted prompt.
+An Echo Dot answers only if its config sets `allow_server_initiated_calls = true` and hardware mute is off. It chimes before it opens the microphone. The device then has about 15 seconds by default (`bridge.proactive_reply_timeout_sec`) for a spoken reply, counted from the end of the opening, or from the call start when there is no opening. A sustained reply switches the call to the normal idle timeout. ChatGPT Dot submits the optional prompt as text. The modular pipeline reads it aloud. Muse accepts calls with an empty or omitted prompt.
 
 ```sh
 curl -H "Authorization: Bearer $DOTDOT_API_TOKEN" -d '{"device_id":"echo-dot-1"}' http://127.0.0.1:8765/api/calls

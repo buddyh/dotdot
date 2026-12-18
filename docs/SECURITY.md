@@ -6,7 +6,7 @@ This document describes the security assumptions, privacy invariants, hardening 
 
 ## Threat Model
 
-`dotdot` connects an Echo Dot 2nd Gen (running Nura / postmarketOS) to a Linux host running `dotdot bridge` over a single WebSocket connection carrying raw 16 kHz PCM audio and JSON control messages.
+`dotdot` connects an Echo Dot 2nd Gen (running Nura / postmarketOS) to a Linux host running `dotdot bridge`. Each Echo Dot holds its own WebSocket connection to the bridge, carrying raw 16 kHz PCM audio and JSON control messages. One bridge can serve several Echo Dots.
 
 ### In Scope
 - Protecting the bridge WebSocket endpoint against unauthorized LAN clients via a shared secret Bearer token.
@@ -24,6 +24,7 @@ This document describes the security assumptions, privacy invariants, hardening 
 ## Network Boundary (LAN / Tailscale)
 
 - Run `dotdot` on a **trusted private LAN** or over an encrypted mesh VPN such as **Tailscale** or **WireGuard**.
+- `bridge.host` defaults to `0.0.0.0`, so the plaintext listener (satellite WebSockets and the HTTP control API) is reachable on every interface of the host. Keep that port on a trusted LAN or put it behind TLS.
 - `satellite.bridge_url` accepts both `ws://` and `wss://` (with `rustls` + WebPKI roots compiled in). If you traverse an untrusted network, terminate TLS in front of `dotdot bridge` (for example with Caddy or nginx) and set `bridge.host = "127.0.0.1"`.
 - On a multi-user or guest-accessible Wi-Fi network, bind `bridge.host` to your specific LAN or Tailscale interface IP and restrict TCP port `8765` with your host firewall (`ufw`, `nftables`, `firewalld`) so only your Echo Dot(s) can connect.
 
@@ -31,8 +32,8 @@ This document describes the security assumptions, privacy invariants, hardening 
 
 ## Constant-Time Bearer Token Authentication
 
-- Every WebSocket upgrade to `/ws` must present `Authorization: Bearer <token>`.
-- Every HTTP control request under `/api/` must present a separate token from the variable named by `bridge.api_token_env` (default `DOTDOT_API_TOKEN`). `dotdot deploy` copies only the satellite token to Echo Dots, so a compromised Echo Dot cannot start calls on other devices. While that variable is unset, `/api/` answers `403 api_disabled`. The bridge checks the token before it reads a request body, and rejects bodies larger than 64 KiB.
+- Every request outside `/api/` is handled as a WebSocket upgrade (satellites use `/ws`) and must present `Authorization: Bearer <token>` with the satellite token.
+- Every HTTP control request under `/api/` must present a separate token from the variable named by `bridge.api_token_env` (default `DOTDOT_API_TOKEN`). `dotdot deploy` copies only the satellite token to Echo Dots, so a compromised Echo Dot cannot start calls on other devices. While that variable is unset, or holds a value the bridge refuses (one containing `$(` or a backtick, or the old documentation example), `/api/` answers `403 api_disabled` and the bridge logs an error. Generate it with `openssl rand -hex 32` in a shell and write only the output to `.env`. The bridge checks the token before it reads a request body, and rejects bodies larger than 64 KiB.
 - The expected secret is loaded from the environment variable named by `bridge.auth_token_env` (default `DOTDOT_TOKEN`), resolved from the process environment or `.env` — never embedded directly in `config.local.toml`.
 - Token comparison uses constant-time byte equality via the [`subtle`](https://crates.io/crates/subtle) crate to mitigate timing side-channel attacks.
 - `dotdot init` generates a cryptographically random token for `.env`. Rotate it by regenerating `DOTDOT_TOKEN` in `.env` and re-running `dotdot deploy`.
@@ -50,7 +51,7 @@ This document describes the security assumptions, privacy invariants, hardening 
    - Microphone uplink frames are hard-gated and never transmitted while muted.
    - The mute state is propagated to the bridge backend (`ControlMessage::Mute`).
    - Server-initiated calls are refused. Hardware mute takes precedence over `allow_server_initiated_calls`.
-3. **Bounded session duration:** `bridge.idle_timeout_sec` (default `90` s) and `bridge.max_call_duration_sec` (default `1800` s) automatically close idle or runaway voice sessions. A server-initiated call also ends if nobody replies within `bridge.proactive_reply_timeout_sec` (default `15` s) of the assistant's opening.
+3. **Bounded session duration:** `bridge.idle_timeout_sec` (default `90` s) and `bridge.max_call_duration_sec` (default `1800` s) automatically close idle or runaway voice sessions. A server-initiated call also ends if nobody replies within `bridge.proactive_reply_timeout_sec` (default `15` s), counted from about the end of the assistant's opening, or from the call start when there is no opening.
 4. **Per-device isolation:** With several Echo Dots connected, call audio and state go only to the device that owns the call. Another device disconnecting or pressing its button does not affect that call.
 
 ---
@@ -68,7 +69,7 @@ This document describes the security assumptions, privacy invariants, hardening 
 
 The following paths contain sensitive credentials or session cookies and are listed in `.gitignore`:
 
-- `.env` — contains `DOTDOT_TOKEN` and optional `STT_API_KEY` / `LLM_API_KEY` / `TTS_API_KEY`.
+- `.env` — contains `DOTDOT_TOKEN`, the optional `DOTDOT_API_TOKEN` for the HTTP control API, and optional `STT_API_KEY` / `LLM_API_KEY` / `TTS_API_KEY`.
 - `config.local.toml` — contains local network addresses and SSH host names.
 - `.chromium-profile/` — contains persistent browser cookies and authentication tokens for `chatgpt-dot-call`.
 
@@ -79,7 +80,7 @@ chmod 600 .env config.local.toml
 chmod 700 .chromium-profile
 ```
 
-Never attach `.env`, `.chromium-profile/`, raw `DOTDOT_TOKEN` values, or CDP WebSocket URLs to issues or pull requests.
+Never attach `.env`, `.chromium-profile/`, raw `DOTDOT_TOKEN` or `DOTDOT_API_TOKEN` values, or CDP WebSocket URLs to issues or pull requests.
 
 ---
 
