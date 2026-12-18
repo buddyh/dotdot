@@ -12,12 +12,13 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
+use crate::bridge::http::HttpLimits;
 use crate::config::{AppConfig, BackendKind, BridgeConfig};
 use crate::protocol::{
     AudioFormat, AudioFrame, AudioFrameKind, ControlMessage, DEFAULT_SAMPLE_RATE, PROTOCOL_VERSION,
@@ -258,6 +259,7 @@ pub(crate) struct Bridge {
     fenced: watch::Sender<u64>,
     next_conn_id: AtomicU64,
     next_call_id: AtomicU64,
+    http_limits: HttpLimits,
 }
 
 impl Bridge {
@@ -267,6 +269,10 @@ impl Bridge {
 
     pub(crate) fn api_token(&self) -> Option<&str> {
         self.api_token.as_deref()
+    }
+
+    pub(crate) fn http_limits(&self) -> HttpLimits {
+        self.http_limits
     }
 
     fn audio_format(&self) -> AudioFormat {
@@ -1056,6 +1062,7 @@ pub struct BridgeServer {
     token: String,
     api_token: Option<String>,
     backends: HashMap<BackendKind, Arc<dyn VoiceBackend>>,
+    http_limits: HttpLimits,
 }
 
 impl BridgeServer {
@@ -1067,6 +1074,7 @@ impl BridgeServer {
             token,
             api_token: None,
             backends,
+            http_limits: HttpLimits::default(),
         }
     }
 
@@ -1080,12 +1088,19 @@ impl BridgeServer {
             token,
             api_token: None,
             backends,
+            http_limits: HttpLimits::default(),
         }
     }
 
     /// Enable the HTTP control API with its own token. Without one, `/api` is off.
     pub fn with_api_token(mut self, api_token: Option<String>) -> Self {
         self.api_token = api_token.filter(|t| !t.is_empty());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_http_limits(mut self, http_limits: HttpLimits) -> Self {
+        self.http_limits = http_limits;
         self
     }
 
@@ -1167,7 +1182,9 @@ impl BridgeServer {
             fenced: watch::channel(0).0,
             next_conn_id: AtomicU64::new(1),
             next_call_id: AtomicU64::new(1),
+            http_limits: self.http_limits,
         });
+        let connection_slots = Arc::new(Semaphore::new(self.http_limits.max_connections));
 
         let mut event_tasks = Vec::new();
         for (kind, rx) in receivers {
@@ -1191,7 +1208,11 @@ impl BridgeServer {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer_addr)) => {
-                            tokio::spawn(super::http::serve_connection(stream, peer_addr, Arc::clone(&bridge)));
+                            let Ok(permit) = Arc::clone(&connection_slots).try_acquire_owned() else {
+                                warn!(%peer_addr, "Dropping connection; too many open HTTP connections");
+                                continue;
+                            };
+                            tokio::spawn(super::http::serve_connection(stream, peer_addr, Arc::clone(&bridge), permit));
                         }
                         Err(err) => {
                             warn!(%err, "TCP accept error");
@@ -1697,6 +1718,140 @@ mod tests {
         }
         // Satellites still connect with their own token.
         let _satellite = bridge.connect("echo", false, false).await;
+        bridge.shutdown().await;
+    }
+
+    fn short_limits() -> HttpLimits {
+        HttpLimits {
+            header_read_timeout: Duration::from_millis(200),
+            body_read_timeout: Duration::from_millis(200),
+            max_connections: 64,
+        }
+    }
+
+    async fn limited_bridge(limits: HttpLimits) -> TestBridge {
+        TestBridge::serve(
+            BridgeServer::new(
+                AppConfig::default(),
+                TOKEN.to_string(),
+                Arc::new(FakeBackend::default()),
+            )
+            .with_api_token(Some(API_TOKEN.to_string()))
+            .with_http_limits(limits),
+        )
+        .await
+    }
+
+    /// Reads until the server closes the socket and returns what it sent.
+    async fn read_until_closed(stream: &mut TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out));
+        match read.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Ok(Err(err)) => panic!("read failed: {err}"),
+            Err(_) => panic!("server kept the connection open"),
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_drops_clients_that_never_finish_headers() {
+        use tokio::io::AsyncWriteExt;
+        let bridge = limited_bridge(short_limits()).await;
+
+        let mut silent = TcpStream::connect(bridge.addr).await.unwrap();
+        read_until_closed(&mut silent).await;
+
+        let mut slow = TcpStream::connect(bridge.addr).await.unwrap();
+        slow.write_all(b"GET /api/devices HTTP/1.1\r\nHost: dotdot\r\n")
+            .await
+            .unwrap();
+        read_until_closed(&mut slow).await;
+
+        // An idle keep-alive connection gets the same deadline for its next request.
+        let mut idle = TcpStream::connect(bridge.addr).await.unwrap();
+        let request = format!(
+            "GET /api/devices HTTP/1.1\r\nHost: dotdot\r\nAuthorization: Bearer {API_TOKEN}\r\n\r\n"
+        );
+        idle.write_all(request.as_bytes()).await.unwrap();
+        let response = read_until_closed(&mut idle).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "unexpected: {response}"
+        );
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http_times_out_slow_request_bodies() {
+        use tokio::io::AsyncWriteExt;
+        let bridge = limited_bridge(short_limits()).await;
+
+        let mut stream = TcpStream::connect(bridge.addr).await.unwrap();
+        let head = format!(
+            "POST /api/calls HTTP/1.1\r\nHost: dotdot\r\nAuthorization: Bearer {API_TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"device_id\""
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let response = read_until_closed(&mut stream).await;
+        assert!(
+            response.starts_with("HTTP/1.1 408"),
+            "unexpected response: {response}"
+        );
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http_caps_open_connections() {
+        let bridge = limited_bridge(HttpLimits {
+            max_connections: 2,
+            ..HttpLimits::default()
+        })
+        .await;
+
+        let first = TcpStream::connect(bridge.addr).await.unwrap();
+        let _second = TcpStream::connect(bridge.addr).await.unwrap();
+        let mut over_cap = TcpStream::connect(bridge.addr).await.unwrap();
+        read_until_closed(&mut over_cap).await;
+
+        // Closing a connection frees its slot.
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let resp = bridge
+                .http
+                .get(bridge.url("/api/devices"))
+                .bearer_auth(API_TOKEN)
+                .send()
+                .await;
+            if let Ok(resp) = resp {
+                assert_eq!(resp.status().as_u16(), 200);
+                break;
+            }
+            assert!(Instant::now() < deadline, "slot was never freed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_outlives_the_header_timeout() {
+        let limits = short_limits();
+        let bridge = limited_bridge(limits).await;
+        let mut ws = bridge.connect("echo", false, false).await;
+
+        tokio::time::sleep(limits.header_read_timeout * 3).await;
+        send(&mut ws, ControlMessage::Ping { ts: 7.0 }).await;
+        assert!(matches!(
+            next_control(&mut ws).await,
+            ControlMessage::Pong { ts } if ts == 7.0
+        ));
+
         bridge.shutdown().await;
     }
 

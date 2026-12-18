@@ -1,15 +1,17 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -20,6 +22,28 @@ use crate::bridge::server::{Bridge, ProactiveCallError, verify_bearer_header};
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 
 type HttpResponse = Response<Full<Bytes>>;
+
+/// Limits that keep a LAN client from holding HTTP connections open forever.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpLimits {
+    /// Time a client has to send a full request head. Hyper also applies it to
+    /// idle keep-alive connections waiting for the next request.
+    pub header_read_timeout: Duration,
+    /// Time a client has to send a full request body.
+    pub body_read_timeout: Duration,
+    /// Connections served at once, not counting upgraded WebSockets.
+    pub max_connections: usize,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            header_read_timeout: Duration::from_secs(10),
+            body_read_timeout: Duration::from_secs(10),
+            max_connections: 64,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,9 +56,14 @@ pub(crate) async fn serve_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     bridge: Arc<Bridge>,
+    _permit: OwnedSemaphorePermit,
 ) {
+    let header_read_timeout = bridge.http_limits().header_read_timeout;
     let service = service_fn(move |req| tokio::spawn(route(req, peer_addr, Arc::clone(&bridge))));
+    // The header timeout stops once a WebSocket upgrade hands the socket off.
     if let Err(err) = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades()
         .await
@@ -95,19 +124,25 @@ async fn api(req: Request<Incoming>, bridge: &Bridge) -> HttpResponse {
 }
 
 async fn start_call(req: Request<Incoming>, bridge: &Bridge) -> HttpResponse {
-    let body = match Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES)
-        .collect()
-        .await
-    {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) if err.is::<LengthLimitError>() => {
+    let body_read_timeout = bridge.http_limits().body_read_timeout;
+    let collect = Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES).collect();
+    let body = match tokio::time::timeout(body_read_timeout, collect).await {
+        Err(_) => {
+            return error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "request body was not received in time",
+            );
+        }
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(err)) if err.is::<LengthLimitError>() => {
             return error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
                 &format!("request body exceeds {MAX_HTTP_BODY_BYTES} bytes"),
             );
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", &err.to_string());
         }
     };
