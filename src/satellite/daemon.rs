@@ -292,12 +292,18 @@ impl SatelliteDaemon {
                     }
                 }
                 Some(()) = button_rx.recv() => {
-                    info!("Action button pressed; sending toggle trigger");
-                    if !session_state.is_active() {
-                        local_trigger_armed_until = Some(Instant::now() + LOCAL_TRIGGER_ARM_WINDOW);
-                    }
+                    let now = Instant::now();
+                    let in_call = session_state.is_active() || local_call_started_at.is_some();
+                    let action = button_action(in_call, local_trigger_armed_until, now);
+                    info!(?action, "Action button pressed; sending trigger");
+                    local_trigger_armed_until = match action {
+                        TriggerAction::Start => Some(now + LOCAL_TRIGGER_ARM_WINDOW),
+                        // Cancelling a pending start must keep a late Connecting
+                        // from opening the mic.
+                        _ => None,
+                    };
                     let msg = ControlMessage::Trigger {
-                        action: TriggerAction::Toggle,
+                        action,
                         source: TriggerSource::Button,
                         keyword: None,
                     };
@@ -494,6 +500,18 @@ async fn answer_proactive_start(
         Ok(()) = mute_rx.changed() => Err("muted"),
         Some(()) = button_rx.recv() => Err("declined"),
         _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => Err("shutting_down"),
+    }
+}
+
+/// Say what the button means from this Dot's side. A Toggle could start a new
+/// call if it reached the bridge just after another stop ended this one. A
+/// start still waiting for the bridge counts as a call, so a second press
+/// cancels it.
+fn button_action(in_call: bool, armed_until: Option<Instant>, now: Instant) -> TriggerAction {
+    if in_call || armed_until.is_some_and(|until| now <= until) {
+        TriggerAction::Stop
+    } else {
+        TriggerAction::Start
     }
 }
 
@@ -1066,6 +1084,17 @@ mod tests {
             .expect("opted-in unmuted satellite accepts");
         assert!(mic_opened(&fixture).await);
         capture.abort();
+    }
+
+    #[test]
+    fn button_sends_an_explicit_start_or_stop() {
+        let now = Instant::now();
+        let pending = Some(now + LOCAL_TRIGGER_ARM_WINDOW);
+        let expired = Some(now - Duration::from_secs(1));
+        assert_eq!(button_action(true, None, now), TriggerAction::Stop);
+        assert_eq!(button_action(false, None, now), TriggerAction::Start);
+        assert_eq!(button_action(false, pending, now), TriggerAction::Stop);
+        assert_eq!(button_action(false, expired, now), TriggerAction::Start);
     }
 
     #[test]

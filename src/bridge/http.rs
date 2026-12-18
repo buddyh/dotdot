@@ -193,7 +193,9 @@ fn proactive_error_status(err: &ProactiveCallError) -> StatusCode {
     match err {
         ProactiveCallError::UnsupportedPrompt => StatusCode::BAD_REQUEST,
         ProactiveCallError::DeviceOffline(_) => StatusCode::NOT_FOUND,
-        ProactiveCallError::DeviceMuted(_) | ProactiveCallError::Busy => StatusCode::CONFLICT,
+        ProactiveCallError::DeviceMuted(_)
+        | ProactiveCallError::Busy
+        | ProactiveCallError::Cancelled => StatusCode::CONFLICT,
         ProactiveCallError::OptedOut(_) | ProactiveCallError::Rejected { .. } => {
             StatusCode::FORBIDDEN
         }
