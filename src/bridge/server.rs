@@ -642,13 +642,25 @@ impl Bridge {
         }
     }
 
-    async fn register(&self, device_id: &str, device: ConnectedDevice) {
-        let previous = self
-            .devices
-            .lock()
-            .unwrap()
-            .insert(device_id.to_string(), device);
-        if let Some(previous) = previous {
+    /// Retire any previous connection for `device_id`, then queue Welcome and
+    /// publish the new one in a single step. Nothing can reach the new
+    /// connection before its Welcome, and its reader is never left waiting on
+    /// the call lock after it is reachable.
+    async fn register(&self, device_id: &str, device: ConnectedDevice, welcome: Message) -> bool {
+        loop {
+            let previous = {
+                let mut devices = self.devices.lock().unwrap();
+                match devices.remove(device_id) {
+                    Some(previous) => previous,
+                    None => {
+                        if !queue_reply(&device.tx, device.conn_id, welcome) {
+                            return false;
+                        }
+                        devices.insert(device_id.to_string(), device);
+                        return true;
+                    }
+                }
+            };
             let old_conn_id = previous.conn_id;
             previous.close.notify_one();
             drop(previous);
@@ -933,19 +945,6 @@ impl Bridge {
                             "Satellite Hello received"
                         );
                         muted = hello_muted;
-                        self.register(
-                            &hello_device_id,
-                            ConnectedDevice {
-                                conn_id,
-                                tx: out_tx.clone(),
-                                close: Arc::clone(&close),
-                                muted,
-                                allow_server_initiated_calls,
-                                pending_ack: None,
-                            },
-                        )
-                        .await;
-                        device_id = Some(hello_device_id);
                         let welcome = ControlMessage::Welcome {
                             protocol_version: PROTOCOL_VERSION,
                             backend: self.backends[&self.config.bridge.backend]
@@ -954,11 +953,27 @@ impl Bridge {
                             session_state: SessionState::Idle,
                             audio_format: self.audio_format(),
                         };
-                        if let Ok(json) = welcome.to_json()
-                            && !queue_reply(&out_tx, conn_id, Message::Text(json.into()))
-                        {
+                        let Ok(welcome) = welcome.to_json() else {
+                            break;
+                        };
+                        let registered = self
+                            .register(
+                                &hello_device_id,
+                                ConnectedDevice {
+                                    conn_id,
+                                    tx: out_tx.clone(),
+                                    close: Arc::clone(&close),
+                                    muted,
+                                    allow_server_initiated_calls,
+                                    pending_ack: None,
+                                },
+                                Message::Text(welcome.into()),
+                            )
+                            .await;
+                        if !registered {
                             break;
                         }
+                        device_id = Some(hello_device_id);
                     }
                     Ok(ControlMessage::Trigger {
                         action,
@@ -1975,6 +1990,61 @@ mod tests {
         assert!(closed.is_ok(), "the bridge must close a silent socket");
         assert_eq!(in_call(&bridge.get_devices().await, "quiet"), None);
         bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_gets_welcome_before_any_queued_call() {
+        let backend = Arc::new(FakeBackend {
+            gate_stop: true,
+            ..FakeBackend::default()
+        });
+        let bridge = Arc::new(TestBridge::start(Arc::clone(&backend)).await);
+        let mut a = bridge.connect("echo-a", true, false).await;
+        let _old_b = bridge.connect("echo-b", true, false).await;
+        send(
+            &mut a,
+            ControlMessage::Trigger {
+                action: TriggerAction::Start,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        expect_state(&mut a, SessionState::Connecting).await;
+        expect_state(&mut a, SessionState::Listening).await;
+
+        // Hold the call lock in a slow stop, queue an API call behind it, then
+        // reconnect the target device while both wait.
+        send(
+            &mut a,
+            ControlMessage::Trigger {
+                action: TriggerAction::Stop,
+                source: TriggerSource::Button,
+                keyword: None,
+            },
+        )
+        .await;
+        backend.stop_entered.notified().await;
+        let request = bridge.start_call(json!({ "device_id": "echo-b" }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reconnect = tokio::spawn({
+            let bridge = Arc::clone(&bridge);
+            async move { bridge.connect("echo-b", true, false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.stop_release.notify_one();
+
+        // `connect` asserts the first message is Welcome.
+        let _new_b = tokio::time::timeout(Duration::from_secs(3), reconnect)
+            .await
+            .expect("reconnect must finish")
+            .unwrap();
+        let (status, _) = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .expect("queued call must not wait for an ack timeout")
+            .unwrap();
+        assert_eq!(status, 404);
+        backend.stop_release.notify_one();
     }
 
     #[tokio::test]
