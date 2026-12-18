@@ -225,6 +225,9 @@ impl SatelliteDaemon {
 
         let frame_bytes = self.config.pipewire.frame_bytes().max(DEFAULT_FRAME_BYTES);
         let call_sock_path = sat.call_mic_sock.clone();
+        let mute_file = MuteWatcher::new(&sat.mute_state_file);
+        // Set while a server-initiated call owns the session; its capture needs a fresh unmute.
+        let mut remote_call = false;
 
         let result: Result<()> = loop {
             tokio::select! {
@@ -269,6 +272,7 @@ impl SatelliteDaemon {
                     } else if session_state.is_active()
                         && local_call_started_at.is_some()
                         && uplink_task.is_none()
+                        && (!remote_call || remote_mute_refusal(is_muted, &mute_file).is_none())
                     {
                         uplink_task = Some(spawn_uplink_capture(
                             call_sock_path.clone(),
@@ -367,6 +371,8 @@ impl SatelliteDaemon {
                                         &call_sock_path,
                                         frame_bytes,
                                         &uplink_tx,
+                                        &mut remote_call,
+                                        &mute_file,
                                     );
                                 }
                                 Ok(ControlMessage::State { state, reason }) => {
@@ -384,6 +390,8 @@ impl SatelliteDaemon {
                                         &call_sock_path,
                                         frame_bytes,
                                         &uplink_tx,
+                                        &mut remote_call,
+                                        &mute_file,
                                     );
                                 }
                                 Ok(ControlMessage::Earcon { name }) => {
@@ -397,6 +405,7 @@ impl SatelliteDaemon {
                                             session_state = SessionState::Connecting;
                                             info!(call_id, "Accepted server-initiated call");
                                             local_call_started_at = Some(Instant::now());
+                                            remote_call = true;
                                             uplink_task = Some(capture);
                                             ControlMessage::ProactiveAck { call_id, accepted: true, reason: None }
                                         }
@@ -472,10 +481,9 @@ async fn accept_proactive_start(
     if in_call {
         return Err("busy");
     }
-    let muted =
-        || is_muted.load(Ordering::Acquire) || MuteWatcher::new(&sat.mute_state_file).read_muted();
-    if muted() {
-        return Err("muted");
+    let mute_file = MuteWatcher::new(&sat.mute_state_file);
+    if let Some(reason) = remote_mute_refusal(is_muted, &mute_file) {
+        return Err(reason);
     }
     let mut speaker = SpeakerPlayback::new(
         &sat.pipewire_runtime_dir,
@@ -494,8 +502,8 @@ async fn accept_proactive_start(
         speaker.stop().await;
         return Err("chime_failed");
     }
-    if muted() {
-        return Err("muted");
+    if let Some(reason) = remote_mute_refusal(is_muted, &mute_file) {
+        return Err(reason);
     }
     if let Err(err) = ring.set_state(SessionState::Connecting) {
         warn!(%err, "Failed to show proactive call on LED ring");
@@ -506,6 +514,19 @@ async fn accept_proactive_start(
         is_muted.clone(),
         uplink_tx.clone(),
     ))
+}
+
+/// Server-initiated capture needs an explicit, fresh unmuted reading. The dev fallback that
+/// treats a missing mute directory as unmuted only applies to locally triggered calls.
+fn remote_mute_refusal(is_muted: &AtomicBool, mute_file: &MuteWatcher) -> Option<&'static str> {
+    if is_muted.load(Ordering::Acquire) {
+        return Some("muted");
+    }
+    match mute_file.read_muted_opt() {
+        Some(false) => None,
+        Some(true) => Some("muted"),
+        None => Some("mute_unknown"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -523,6 +544,8 @@ fn update_session_state(
     call_sock_path: &str,
     frame_bytes: usize,
     uplink_tx: &mpsc::Sender<Vec<u8>>,
+    remote_call: &mut bool,
+    mute_file: &MuteWatcher,
 ) {
     if *current != next {
         info!(
@@ -548,7 +571,12 @@ fn update_session_state(
             if local_call_started_at.is_none() {
                 *local_call_started_at = Some(Instant::now());
             }
-            if !is_muted.load(Ordering::Acquire) && uplink_task.is_none() {
+            let may_capture = if *remote_call {
+                remote_mute_refusal(is_muted, mute_file).is_none()
+            } else {
+                !is_muted.load(Ordering::Acquire)
+            };
+            if may_capture && uplink_task.is_none() {
                 *uplink_task = Some(spawn_uplink_capture(
                     call_sock_path.to_string(),
                     frame_bytes,
@@ -565,6 +593,7 @@ fn update_session_state(
     } else {
         *local_call_started_at = None;
         *local_trigger_armed_until = None;
+        *remote_call = false;
         stop_uplink_capture(uplink_task);
         let _ = playback_tx.try_send(PlaybackCommand::Stop);
     }
@@ -760,19 +789,38 @@ mod tests {
         }
     }
 
+    /// A stand-in `biscuit-earcon` whose `--path` resolves to a real file and whose
+    /// playback runs the shell snippet `playing`.
+    fn earcon_player(fixture: &ProactiveFixture, playing: &str) -> EarconPlayer {
+        use std::os::unix::fs::PermissionsExt;
+
+        let chime = fixture.dir.path().join("chime.wav");
+        std::fs::write(&chime, b"RIFF").unwrap();
+        let player = fixture.dir.path().join("biscuit-earcon");
+        std::fs::write(
+            &player,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --path ]; then echo {}; else {playing}; fi\n",
+                chime.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
+        EarconPlayer::new("", true).with_binary(player)
+    }
+
     async fn answer(
         fixture: &ProactiveFixture,
         playback_exit: u8,
     ) -> Result<JoinHandle<()>, &'static str> {
-        use std::os::unix::fs::PermissionsExt;
+        answer_playing(fixture, &format!("exit {playback_exit}")).await
+    }
 
-        let player = fixture.dir.path().join("biscuit-earcon");
-        std::fs::write(
-            &player,
-            format!("#!/bin/sh\nif [ \"$1\" = --path ]; then echo /chime.wav; else exit {playback_exit}; fi\n"),
-        ).unwrap();
-        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let earcon = EarconPlayer::new("", true).with_binary(player);
+    async fn answer_playing(
+        fixture: &ProactiveFixture,
+        playing: &str,
+    ) -> Result<JoinHandle<()>, &'static str> {
+        let earcon = earcon_player(fixture, playing);
         let (uplink_tx, _uplink_rx) = mpsc::channel(4);
         let is_muted = Arc::new(AtomicBool::new(false));
         accept_proactive_start(
@@ -805,6 +853,86 @@ mod tests {
         let fixture = proactive_fixture(true, true);
         assert_eq!(answer(&fixture, 0).await.err(), Some("muted"));
         assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn missing_mute_directory_refuses_and_keeps_mic_closed() {
+        let mut fixture = proactive_fixture(true, false);
+        fixture.config.satellite.mute_state_file = fixture
+            .dir
+            .path()
+            .join("no-such-dir/muted")
+            .display()
+            .to_string();
+        assert_eq!(answer(&fixture, 0).await.err(), Some("mute_unknown"));
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn mute_engaged_during_chime_refuses_and_keeps_mic_closed() {
+        let fixture = proactive_fixture(true, false);
+        let mute_file = &fixture.config.satellite.mute_state_file;
+        let engage_mute = format!("echo 1 > '{mute_file}'");
+        assert_eq!(
+            answer_playing(&fixture, &engage_mute).await.err(),
+            Some("muted")
+        );
+        assert!(!mic_opened(&fixture).await);
+    }
+
+    #[tokio::test]
+    async fn remote_capture_does_not_resume_without_fresh_unmute() {
+        let dir = tempdir().unwrap();
+        let mute_path = dir.path().join("no-such-dir/muted");
+        let muted = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let ring = RingController::new(dir.path().join("ring-control"));
+        let mut current = SessionState::Connecting;
+        let mut started = Some(Instant::now());
+        let mut uplink_task = None;
+        let (playback_tx, _playback_rx) = mpsc::channel(8);
+        let (uplink_tx, _uplink_rx) = mpsc::channel(8);
+        let mut resume = |remote: bool, uplink_task: &mut Option<JoinHandle<()>>| {
+            let mut remote = remote;
+            update_session_state(
+                &mut current,
+                SessionState::Listening,
+                None,
+                &mut None,
+                &mut started,
+                &muted,
+                &active,
+                &ring,
+                &playback_tx,
+                uplink_task,
+                "/unused/call.sock",
+                DEFAULT_FRAME_BYTES,
+                &uplink_tx,
+                &mut remote,
+                &MuteWatcher::new(&mute_path),
+            );
+        };
+
+        resume(true, &mut uplink_task);
+        assert!(
+            uplink_task.is_none(),
+            "unknown mute state must keep a remote call's mic closed"
+        );
+
+        // Local calls keep the dev-host fallback.
+        resume(false, &mut uplink_task);
+        uplink_task
+            .take()
+            .expect("local call resumes capture")
+            .abort();
+
+        std::fs::create_dir(mute_path.parent().unwrap()).unwrap();
+        std::fs::write(&mute_path, "0\n").unwrap();
+        resume(true, &mut uplink_task);
+        uplink_task
+            .take()
+            .expect("fresh unmute resumes remote capture")
+            .abort();
     }
 
     #[tokio::test]
@@ -859,6 +987,8 @@ mod tests {
             "/unused/call.sock",
             DEFAULT_FRAME_BYTES,
             &uplink_tx,
+            &mut false,
+            &MuteWatcher::new("/unused/muted"),
         );
 
         assert_eq!(current, SessionState::Idle);
