@@ -167,6 +167,19 @@ pub async fn run_doctor(
             format!("{token_var}=UNSET{dotenv_note} (run `dotdot init`)"),
         ),
     }
+    let api_var = &config.bridge.api_token_env;
+    match config.resolve_api_token(dotenv_path) {
+        Some(_) => report.push(
+            "api-token",
+            CheckStatus::Ok,
+            format!("{api_var}=SET{dotenv_note} (HTTP control API on)"),
+        ),
+        None => report.push(
+            "api-token",
+            CheckStatus::Skip,
+            format!("{api_var}=UNSET{dotenv_note} (HTTP control API off)"),
+        ),
+    }
 
     // Optional modular API keys (never prints values!).
     if config.bridge.backend == BackendKind::ModularPipeline {

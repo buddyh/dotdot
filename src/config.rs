@@ -124,6 +124,9 @@ pub struct BridgeConfig {
     pub host: String,
     pub port: u16,
     pub auth_token_env: String,
+    /// Separate secret for the HTTP control API. Satellites never receive it.
+    /// The API is off while this variable is unset.
+    pub api_token_env: String,
     pub backend: BackendKind,
     /// Optional wake-word label -> backend route overrides (e.g. `hey_dot = "chatgpt-dot-call"`,
     /// `hey_muse = "muse-gadget-call"`). Unmatched triggers and Action button presses use `backend`.
@@ -139,6 +142,7 @@ impl Default for BridgeConfig {
             host: "0.0.0.0".to_string(),
             port: 8765,
             auth_token_env: "DOTDOT_TOKEN".to_string(),
+            api_token_env: "DOTDOT_API_TOKEN".to_string(),
             backend: BackendKind::ChatgptDotCall,
             routes: HashMap::new(),
             idle_timeout_sec: 90,
@@ -607,6 +611,11 @@ impl AppConfig {
 
     pub fn resolve_bridge_token(&self, dotenv_path: Option<&Path>) -> Result<String, ConfigError> {
         resolve_secret(&self.bridge.auth_token_env, dotenv_path)
+    }
+
+    /// The control API token, or `None` when the API is off.
+    pub fn resolve_api_token(&self, dotenv_path: Option<&Path>) -> Option<String> {
+        resolve_optional_secret(&self.bridge.api_token_env, dotenv_path)
     }
 
     pub fn resolve_satellite_token(

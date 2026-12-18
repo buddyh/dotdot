@@ -6,6 +6,9 @@
 host = "0.0.0.0"
 port = 8765
 auth_token_env = "DOTDOT_TOKEN"
+# Separate token for the HTTP control API (/api). Satellites never receive it, and the API is
+# off until this variable is set in the bridge's .env or environment.
+api_token_env = "DOTDOT_API_TOKEN"
 # Default voice backend (used by the physical Action button and unmatched triggers):
 #   "chatgpt-dot-call" | "muse-gadget-call" | "modular-pipeline"
 backend = "chatgpt-dot-call"

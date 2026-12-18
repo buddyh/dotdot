@@ -260,8 +260,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = AppConfig::load(&config)?;
             let dotenv_path = resolve_dotenv_path(&config, dotenv.as_deref());
             let token = cfg.resolve_bridge_token(dotenv_path.as_deref())?;
+            let api_token = cfg.resolve_api_token(dotenv_path.as_deref());
             let backends = create_backends(&cfg, dotenv_path);
-            let server = BridgeServer::new_routed(cfg, token, backends);
+            let server = BridgeServer::new_routed(cfg, token, backends).with_api_token(api_token);
             server.run().await?;
             Ok(ExitCode::SUCCESS)
         }
