@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::backends::{BackendError, BackendEvent, BoxFuture, VoiceBackend};
 use crate::bridge::http::HttpLimits;
@@ -1207,20 +1207,24 @@ impl BridgeServer {
             receivers.push((kind, rx));
         }
         info!(addr = %local_addr, default_backend = config.bridge.backend.as_str(), routes = ?config.bridge.routes, "dotdot bridge listening for satellite WebSocket and HTTP connections");
-        match self.api_token.as_deref() {
-            None => info!(
+        let mut api_token = self.api_token;
+        if api_token.as_deref() == Some(self.token.as_str()) {
+            // Every Dot holds the satellite token, so sharing it would let any Dot start calls.
+            error!(
+                env = %config.bridge.api_token_env,
+                "The control API token matches the satellite token; HTTP control API is off until this variable holds its own token"
+            );
+            api_token = None;
+        } else if api_token.is_none() {
+            info!(
                 env = %config.bridge.api_token_env,
                 "HTTP control API is off; set this variable to enable it"
-            ),
-            Some(api_token) if api_token == self.token => warn!(
-                "The control API token matches the satellite token; any satellite can start calls"
-            ),
-            Some(_) => {}
+            );
         }
         let bridge = Arc::new(Bridge {
             config,
             token: self.token,
-            api_token: self.api_token,
+            api_token,
             backends: self.backends,
             events,
             call_mutex: Mutex::new(()),
@@ -1768,6 +1772,31 @@ mod tests {
             assert_eq!(body["error"], "api_disabled");
         }
         // Satellites still connect with their own token.
+        let _satellite = bridge.connect("echo", false, false).await;
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn http_api_is_off_when_it_shares_the_satellite_token() {
+        let bridge = TestBridge::serve(
+            BridgeServer::new(
+                AppConfig::default(),
+                TOKEN.to_string(),
+                Arc::new(FakeBackend::default()),
+            )
+            .with_api_token(Some(TOKEN.to_string())),
+        )
+        .await;
+        let resp = bridge
+            .http
+            .get(bridge.url("/api/devices"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "api_disabled");
         let _satellite = bridge.connect("echo", false, false).await;
         bridge.shutdown().await;
     }
