@@ -16,7 +16,12 @@ use crate::protocol::{SessionState, compute_pcm16_rms};
 const MAX_HISTORY_MESSAGES: usize = 20;
 const PREROLL_MS: usize = 200;
 const DEFAULT_OPENAI_TTS_PCM_RATE: u32 = 24_000;
-const TTS_PREBUFFER_FRAMES: usize = 3;
+/// How far ahead of real time TTS audio is sent to the satellite. The
+/// satellite only prefills 60 ms and then writes straight into PipeWire, so
+/// the bridge must keep it fed: pacing with a relative 20 ms sleep per frame
+/// runs slightly slow (timer overshoot, more so in a VM), the satellite
+/// drains and PipeWire underruns every few frames, which is heard as crackle.
+const TTS_LEAD: Duration = Duration::from_millis(200);
 
 /// Wrap raw 16-bit signed little-endian PCM in a standard 44-byte RIFF/WAVE header.
 pub fn wrap_pcm_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
@@ -519,6 +524,7 @@ impl ModularPipelineBackend {
         let mut pending_in = Vec::<u8>::new();
         let mut pending_out = Vec::<u8>::new();
         let mut sent_frames: usize = 0;
+        let mut pace_origin: Option<tokio::time::Instant> = None;
 
         while let Some(chunk) = tts_resp
             .chunk()
@@ -538,7 +544,15 @@ impl ModularPipelineBackend {
 
             while pending_out.len() >= frame_bytes {
                 let frame: Vec<u8> = pending_out.drain(..frame_bytes).collect();
-                if !send_tts_frame(tx, frame, &mut sent_frames, frame_interval).await {
+                if !send_tts_frame(
+                    tx,
+                    frame,
+                    &mut sent_frames,
+                    frame_interval,
+                    &mut pace_origin,
+                )
+                .await
+                {
                     return Ok(());
                 }
             }
@@ -553,7 +567,15 @@ impl ModularPipelineBackend {
         for frame in pending_out.chunks(frame_bytes) {
             let mut frame = frame.to_vec();
             frame.resize(frame_bytes, 0);
-            if !send_tts_frame(tx, frame, &mut sent_frames, frame_interval).await {
+            if !send_tts_frame(
+                tx,
+                frame,
+                &mut sent_frames,
+                frame_interval,
+                &mut pace_origin,
+            )
+            .await
+            {
                 return Ok(());
             }
         }
@@ -567,6 +589,7 @@ async fn send_tts_frame(
     frame: Vec<u8>,
     sent_frames: &mut usize,
     frame_interval: Duration,
+    pace_origin: &mut Option<tokio::time::Instant>,
 ) -> bool {
     if *sent_frames == 0
         && tx
@@ -583,8 +606,22 @@ async fn send_tts_frame(
         return false;
     }
     *sent_frames += 1;
-    if *sent_frames > TTS_PREBUFFER_FRAMES {
-        tokio::time::sleep(frame_interval).await;
+
+    // Pace against a fixed origin (audio sent vs. wall clock), so timer
+    // overshoot can't accumulate, and stay TTS_LEAD ahead of playback.
+    let now = tokio::time::Instant::now();
+    let origin = pace_origin.get_or_insert(now);
+    let sent_audio = frame_interval * u32::try_from(*sent_frames).unwrap_or(u32::MAX);
+    let elapsed = now.saturating_duration_since(*origin);
+    if elapsed > sent_audio {
+        // TTS arrived slower than real time (e.g. between sentences): the
+        // satellite has run dry anyway, so rebuild the lead from here.
+        *origin = now.checked_sub(sent_audio).unwrap_or(now);
+    } else {
+        let ahead = sent_audio - elapsed;
+        if ahead > TTS_LEAD {
+            tokio::time::sleep(ahead - TTS_LEAD).await;
+        }
     }
     true
 }
@@ -746,6 +783,107 @@ mod tests {
             buf.extend_from_slice(&sample_val.to_le_bytes());
         }
         buf
+    }
+
+    /// Drains backend events so `send_tts_frame` never blocks on the channel.
+    fn tts_channel() -> (mpsc::Sender<BackendEvent>, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::channel::<BackendEvent>(1024);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        (tx, drain)
+    }
+
+    /// How far the audio sent so far is ahead of the time elapsed since `start`
+    /// (negative = the satellite has already run out).
+    fn lead_ms(sent_frames: usize, interval: Duration, start: tokio::time::Instant) -> i64 {
+        let sent = interval.as_millis() as i64 * sent_frames as i64;
+        sent - start.elapsed().as_millis() as i64
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tts_pacing_does_not_drift_when_each_frame_runs_late() {
+        // Every frame costs 1 ms of extra latency (timer overshoot, send
+        // time). A relative "sleep 20 ms per frame" loop falls 1 ms behind per
+        // frame and the satellite's small prebuffer runs dry within a few
+        // dozen frames; pacing against a fixed origin must absorb it.
+        let (tx, drain) = tts_channel();
+        let interval = Duration::from_millis(20);
+        let (mut sent, mut origin) = (0usize, None);
+        let start = tokio::time::Instant::now();
+        for _ in 0..500 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(send_tts_frame(&tx, vec![0u8; 640], &mut sent, interval, &mut origin).await);
+            let lead = lead_ms(sent, interval, start);
+            assert!(
+                lead >= 0,
+                "satellite ran dry: {lead} ms behind after {sent} frames"
+            );
+            assert!(
+                lead <= TTS_LEAD.as_millis() as i64 + 20,
+                "sent too far ahead: {lead} ms after {sent} frames"
+            );
+        }
+        // 10 s of audio, held TTS_LEAD ahead of real time to the end.
+        let lead = lead_ms(sent, interval, start);
+        assert!(
+            (TTS_LEAD.as_millis() as i64 - 20..=TTS_LEAD.as_millis() as i64).contains(&lead),
+            "lead at the end: {lead} ms"
+        );
+        drop(tx);
+        drain.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tts_pacing_rebuilds_its_lead_after_a_tts_stall() {
+        let (tx, drain) = tts_channel();
+        let interval = Duration::from_millis(20);
+        let (mut sent, mut origin) = (0usize, None);
+        for _ in 0..50 {
+            assert!(send_tts_frame(&tx, vec![0u8; 640], &mut sent, interval, &mut origin).await);
+        }
+        // TTS stalls for 2 s mid-reply (e.g. between sentences); the satellite
+        // has run dry, so the next frames must go out at once to rebuild the
+        // lead, not be held back to "catch up" with the old schedule.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let resumed = tokio::time::Instant::now();
+        let lead_frames = (TTS_LEAD.as_millis() / interval.as_millis()) as usize;
+        for _ in 0..lead_frames {
+            assert!(send_tts_frame(&tx, vec![0u8; 640], &mut sent, interval, &mut origin).await);
+        }
+        assert_eq!(
+            resumed.elapsed(),
+            Duration::ZERO,
+            "rebuilding the lead must not wait"
+        );
+        // ...and after that it is paced in real time again.
+        for _ in 0..50 {
+            assert!(send_tts_frame(&tx, vec![0u8; 640], &mut sent, interval, &mut origin).await);
+        }
+        let paced = resumed.elapsed();
+        assert!(
+            paced >= interval * 49 && paced <= interval * 51,
+            "50 frames after the lead took {paced:?}"
+        );
+        drop(tx);
+        drain.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tts_pacing_sends_the_lead_without_waiting() {
+        // The first TTS_LEAD of audio goes out immediately so the satellite
+        // can start playback; only then does real-time pacing begin.
+        let (tx, drain) = tts_channel();
+        let interval = Duration::from_millis(20);
+        let (mut sent, mut origin) = (0usize, None);
+        let start = tokio::time::Instant::now();
+        let lead_frames = (TTS_LEAD.as_millis() / interval.as_millis()) as usize;
+        for _ in 0..lead_frames {
+            assert!(send_tts_frame(&tx, vec![0u8; 640], &mut sent, interval, &mut origin).await);
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(send_tts_frame(&tx, vec![0u8; 640], &mut sent, interval, &mut origin).await);
+        assert_eq!(start.elapsed(), interval);
+        drop(tx);
+        drain.await.unwrap();
     }
 
     #[test]
